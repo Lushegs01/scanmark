@@ -1,0 +1,6 @@
+node_modules/
+out/
+*.raw
+audio/source/*.48k.raw
+audio/out/
+public/audio/

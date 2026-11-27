@@ -1,0 +1,118 @@
+{
+ "fps": 30,
+ "durationInFrames": 1200,
+ "vo": [
+  {
+   "id": 1,
+   "text": "Class time is for learning.",
+   "file": "vo_01.wav",
+   "startFrame": 11,
+   "durationSec": 1.651
+  },
+  {
+   "id": 2,
+   "text": "Not chasing attendance.",
+   "file": "vo_02.wav",
+   "startFrame": 65,
+   "durationSec": 1.417
+  },
+  {
+   "id": 3,
+   "text": "Registers passed around.",
+   "file": "vo_03.wav",
+   "startFrame": 132,
+   "durationSec": 1.373
+  },
+  {
+   "id": 4,
+   "text": "Names called out.",
+   "file": "vo_04.wav",
+   "startFrame": 180,
+   "durationSec": 0.92
+  },
+  {
+   "id": 5,
+   "text": "Minutes the lecture never gets back.",
+   "file": "vo_05.wav",
+   "startFrame": 216,
+   "durationSec": 2.15
+  },
+  {
+   "id": 6,
+   "text": "Meet ScanMark.",
+   "file": "vo_06.wav",
+   "startFrame": 321,
+   "durationSec": 1.107
+  },
+  {
+   "id": 7,
+   "text": "The lecturer opens a session.",
+   "file": "vo_07.wav",
+   "startFrame": 480,
+   "durationSec": 1.574
+  },
+  {
+   "id": 8,
+   "text": "A fresh QR code goes up.",
+   "file": "vo_08.wav",
+   "startFrame": 533,
+   "durationSec": 1.563
+  },
+  {
+   "id": 9,
+   "text": "Students scan with their phones.",
+   "file": "vo_09.wav",
+   "startFrame": 584,
+   "durationSec": 1.682
+  },
+  {
+   "id": 10,
+   "text": "ScanMark checks the code and the classroom location\u2026",
+   "file": "vo_10.wav",
+   "startFrame": 636,
+   "durationSec": 2.805
+  },
+  {
+   "id": 11,
+   "text": "\u2026and attendance is recorded.",
+   "file": "vo_11.wav",
+   "startFrame": 720,
+   "durationSec": 1.822
+  },
+  {
+   "id": 12,
+   "text": "Less admin for lecturers.",
+   "file": "vo_12.wav",
+   "startFrame": 798,
+   "durationSec": 1.531
+  },
+  {
+   "id": 13,
+   "text": "Faster check-in for students.",
+   "file": "vo_13.wav",
+   "startFrame": 867,
+   "durationSec": 1.652
+  },
+  {
+   "id": 14,
+   "text": "Clearer records for the institution.",
+   "file": "vo_14.wav",
+   "startFrame": 936,
+   "durationSec": 1.92
+  },
+  {
+   "id": 15,
+   "text": "ScanMark.",
+   "file": "vo_15.wav",
+   "startFrame": 1038,
+   "durationSec": 0.745
+  },
+  {
+   "id": 16,
+   "text": "Every presence, accounted for.",
+   "file": "vo_16.wav",
+   "startFrame": 1068,
+   "durationSec": 1.804
+  }
+ ]
+}

@@ -1,0 +1,27 @@
+{
+  "name": "scanmark-promo",
+  "private": true,
+  "version": "1.0.0",
+  "description": "ScanMark promotional film — Remotion source project",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "audio": "python3 audio/build_audio.py",
+    "render:master": "remotion render src/index.ts ScanMarkMaster out/scanmark-master-16x9.mp4",
+    "render:nonarr": "remotion render src/index.ts ScanMarkMasterNoVO out/scanmark-master-16x9-no-narration.mp4",
+    "render:vertical": "remotion render src/index.ts ScanMarkVertical out/scanmark-vertical-9x16.mp4",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.547",
+    "@remotion/google-fonts": "4.0.547",
+    "remotion": "4.0.547",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "qrcode": "1.5.4"
+  },
+  "devDependencies": {
+    "@types/react": "19.1.8",
+    "@types/qrcode": "1.5.5",
+    "typescript": "5.8.3"
+  }
+}
