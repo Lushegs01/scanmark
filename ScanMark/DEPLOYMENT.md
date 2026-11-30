@@ -294,6 +294,13 @@ quietly at every phone.
 | `GUNICORN_TIMEOUT` | 60 | Above the 30s platform router timeout on purpose. |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `threads + 1` / `threads` | **Per worker.** Postgres sees up to `instances × workers × (pool + overflow)` — 40 per instance with the defaults. A worker cannot use more connections at once than it has threads, so sizing above that only occupies slots another instance needs. Keep below your plan's cap, or put PgBouncer in front when scaling out. |
 | `DB_POOL_TIMEOUT` | 10 | Seconds a request waits for a connection before returning a retryable 503. A scan that has waited 30 s has an expired QR token anyway; failing fast frees the request slot. |
+| `DB_CONNECT_TIMEOUT` / `DB_STATEMENT_TIMEOUT_MS` / `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | 5 / `min(30000, GUNICORN_TIMEOUT−5s)` / 60000 | PostgreSQL time limits; `0` disables the last two (needed behind PgBouncer transaction mode). See "Failure recovery". |
+| `REDIS_BREAKER_BASE_SECONDS` / `REDIS_BREAKER_CAP_SECONDS` | 1 / 30 | Backoff between probes of an unavailable Redis. |
+| `CAMPOS_CLAIM_LEASE_SECONDS` | 120 | How long a sweeper's claim on an outbox row lasts; must exceed one delivery (~35 s worst case). |
+| `MIGRATION_LOCK_TIMEOUT` | `15s` | `migrate.py` gives up rather than queue DDL behind a long transaction. |
+| `SCANMARK_ALLOW_NEWER_SCHEMA` | false | Lets this code boot on a schema migrated by a newer release (planned rollback only). |
+| `STAFF_EMAIL_VERIFICATION` | true | Lecturer/Course Coordinator self-signups must confirm their address. `false` restores the old students-only gate (explicit risk acceptance). |
+| `GEOFENCE_UNCERTAIN_SIGMA` | 1 | Width of the "not precise enough to tell" band at the geofence edge, in multiples of the reading's accuracy; 0 disables it. See GPS.md. |
 | `PASSWORD_HASH_CONCURRENCY` | `min(4, CPUs)`, ≥2 | **Instance-wide** cap on simultaneous password hashes, shared out across workers. Verifying a password costs ~100 ms of CPU and ~32 MB of RAM (scrypt is memory-hard), and throughput stops improving past a handful. Derive yours with `python benchmarks/benchmark_password_hash.py`. |
 | `PASSWORD_HASH_MAX_WAIT_SECONDS` | 2 | How long a login waits for a hashing slot before it is shed with 503 + `Retry-After`. |
 | `TRUSTED_PROXY_COUNT` | 1 in production, 0 elsewhere | Reverse-proxy hops that rewrite `X-Forwarded-For`/`-Proto`. **Without this every per-IP rate limit becomes one global bucket**, because every request appears to come from the load balancer. Cloudflare in front of Render is 2. Set 0 only when gunicorn is directly exposed. |
@@ -470,7 +477,8 @@ unusually common.
 
 ### Rolling it out
 
-1. Deploy. The boot migration adds `attendance.submission_method VARCHAR(20)
+1. Deploy (`python migrate.py upgrade` first — see MIGRATIONS.md). The
+   migration adds `attendance.submission_method VARCHAR(20)
    NOT NULL DEFAULT 'qr'` — a catalogue-only change on PostgreSQL 11+ (no
    rewrite, no long lock). Every existing row reads `qr`, which is what they
    were. Workers still on the previous release keep inserting; the default
@@ -511,10 +519,141 @@ warning naming the variable that allowed it.
 | Redis (`REDIS_URL`), or a `REDIS_URL` that does not answer a ping | `ALLOW_MISSING_REDIS=true` |
 | `PUBLIC_ORIGIN` | `ALLOW_HOST_HEADER_URLS=true` |
 
-Schema migrations are fatal too. A failed index creation used to print
-"will retry next boot" and let the worker serve without the unique attendance
-index — every scan then hit `INSERT ... ON CONFLICT` with no constraint to
-name, returning a 500 per student for the whole class.
+| A database schema that is not at this release's migration head (empty, pre-versioning, pending, or from a newer release) | none for empty/pending — run `python migrate.py upgrade`; `SCANMARK_ALLOW_NEWER_SCHEMA=true` for a planned rollback only |
+
+**The web process never changes the schema.** Migrations are an explicit
+release step (`python migrate.py upgrade`) that runs before the new release
+takes traffic; the boot only reads the recorded revision. A failed index
+creation used to print "will retry next boot" and let the worker serve without
+the unique attendance index — every scan then hit `INSERT ... ON CONFLICT` with
+no constraint to name, returning a 500 per student for the whole class. Now a
+failed migration exits non-zero (PostgreSQL rolls the revision back) and no
+release can boot until the database is current. See **MIGRATIONS.md** for the
+commands, the deployment sequence and the rollback procedure.
+
+## Failure recovery
+
+The rule throughout: **a student is told "marked" only after the attendance
+row has committed.** Every failure path below either records the attendance,
+or says plainly that it is not confirmed — and a retry is always safe, because
+one row per (student, class session) is enforced by the unique index
+`uq_attendance_student_session`, so a repeat is answered "already marked"
+(which the pages show as marked when it was their own earlier attempt).
+
+### Redis unavailable
+
+Each Redis call is bounded to one `REDIS_SOCKET_TIMEOUT` (no inline retries —
+the old `retry_on_timeout` made a command against a hung Redis cost 8 s) and
+sits behind a per-process circuit breaker: after a failure, Redis is skipped
+for a jittered, exponentially growing interval (`REDIS_BREAKER_BASE_SECONDS`
+1 s → `REDIS_BREAKER_CAP_SECONDS` 30 s), then exactly one request probes it.
+Recovery is automatic and needs no background reconnect loop.
+
+| Depends on Redis | During an outage | Why that is safe |
+|---|---|---|
+| Server-side sessions | signed-cookie sessions (separate breaker, `SESSION_STORE_BREAKER_SECONDS`); remember-me re-establishes users; pages that lose their CSRF token are sent a fresh one and resend once | the security stamp is still checked against PostgreSQL on every request |
+| Rate limits (login, signup, recovery, attendance) | **the same limits, counted in-process per worker** until Redis returns (Flask-Limiter in-memory fallback, re-probed with backoff) | used to fail **open** — brute-force limits switched off during an outage; now bounded at limit × workers |
+| Manual attendance codes (wrong-guess counter) | **refused** (503 `verification_unavailable`); QR scanning carries on | fails closed: without a shared counter each worker would grant its own allowance of guesses |
+| Classroom pin | rebuilt from the saved classroom in PostgreSQL | |
+| QR token / PNG / headcount / event caches | recomputed | caches only |
+| Admission shaping (`SCAN_ADMISSION_RATE`) | admits | load shaping, not a security control |
+| Outbox sweeper election | every worker sweeps | claims are fenced (below), so this is wasteful, not wrong |
+
+Production refuses to **boot** without a reachable Redis (`ALLOW_MISSING_REDIS`
+to override); after boot an outage degrades as above.
+
+### PostgreSQL saturated or unavailable
+
+| Setting | Default | Effect |
+|---|---|---|
+| `DB_POOL_TIMEOUT` | 10 s | a request waits at most this long for a pooled connection |
+| `DB_CONNECT_TIMEOUT` | 5 s | a black-holed or failing-over database does not hold a worker for the TCP timeout |
+| `DB_STATEMENT_TIMEOUT_MS` | `min(30 000, GUNICORN_TIMEOUT − 5 s)` | a runaway query, or one queued behind a lock, is cancelled before gunicorn would SIGKILL the worker |
+| `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` | 60 000 | a leaked open transaction cannot hold row locks (and block End Class) indefinitely |
+
+Pool exhaustion, a refused or dropped connection, the role's or server's
+connection limit, and a cancelled statement all return **503 with
+`Retry-After`** (`database_saturated` / `database_unavailable`), with the
+transaction rolled back and the message "not confirmed — trying again cannot
+mark you twice". The pages retry these automatically with jittered backoff.
+Writes are never retried server-side; the client's retry is what is idempotent.
+
+Behind **PgBouncer in transaction mode**, startup `options` are refused unless
+`ignore_startup_parameters` includes `options`: set
+`DB_STATEMENT_TIMEOUT_MS=0` and `DB_IDLE_IN_TRANSACTION_TIMEOUT_MS=0` and set
+the limits on the database role instead
+(`ALTER ROLE scanmark SET statement_timeout = '30s'`).
+
+### Network interruptions
+
+- The scanner keeps one *pending* submission per (account, class session) and
+  retries it on connection loss, 5xx and 429, at the server's `Retry-After`
+  where given, for up to several minutes. Its state is visible: "Waiting for
+  signal…", "ScanMark is busy; retrying in Ns", then confirmed or explained.
+- With no signal at all the service worker keeps a copy **only until the QR
+  token's own expiry** (`QR_CODE_WINDOW`), answering `queued` — never success.
+  An expired token is refused with `offline_expired` and the student is asked to
+  scan the current code; expired tokens are never accepted to make offline
+  attendance easier.
+- If the connection drops mid-request the page does not claim "not recorded"
+  (the server may have committed): it says the attendance is *not confirmed
+  yet*, and the code box asks the server (`/api/attendance/manual/sessions`,
+  `already_marked`) as soon as the signal returns.
+
+### Restarts, redeploys and the CampOS outbox
+
+- An attendance is the committed row; a worker that dies mid-request loses only
+  an uncommitted transaction, which PostgreSQL rolls back.
+- CampOS delivery is a transactional outbox: `campos_state='pending'` is written
+  by the same INSERT as the attendance. The in-process attempt is an
+  optimisation; the sweeper owns delivery.
+- **Claims are leases with a fencing token** (migration 0002). The sweeper
+  stamps each claimed row with a random `campos_claim_token` and a lease of
+  `CAMPOS_CLAIM_LEASE_SECONDS` (120 s), commits, and only then calls CampOS — no
+  transaction is held across HTTP. Every later write about the row (renew,
+  sent, retry, dead-letter) is conditional on the token, so an instance whose
+  lease lapsed can neither re-deliver nor overwrite the winner's outcome, and
+  `sent`/`failed` are terminal. The old claim held `FOR UPDATE` locks that the
+  first committed outcome released for the rest of the batch: reproduced, two
+  sweepers delivered 6 rows 15 times.
+- A worker SIGKILLed mid-delivery needs no manual intervention: its leases
+  expire and any instance's next sweep delivers the rows. Deliveries carry a
+  stable `externalId` (`scanmark-attendance:<id>`), so a delivery cut off after
+  CampOS received it is recognisable as the same event.
+- Retries back off exponentially with full jitter up to
+  `CAMPOS_RETRY_CAP_SECONDS`, and dead-letter as `failed` after
+  `CAMPOS_MAX_ATTEMPTS` (visible in `/internal/metrics`).
+- `gunicorn` graceful shutdown finishes in-flight requests; deploy with a
+  rolling restart so a class never sees all instances down at once.
+- **No threads in the gunicorn master.** With `preload_app` the master imports
+  the app and forks every worker, so any thread alive in it at `fork()` can
+  leave a lock held, forever, in the new worker. Two did: the CampOS sweeper
+  (started at import; it also swept from the master) held SQLAlchemy's
+  mapper-configuration mutex and hung the worker's first query, and gunicorn
+  25.1's control-socket thread hung workers before they booted. Both now stay
+  out of the master: `gunicorn.conf.py` sets `SCANMARK_THREADS_AFTER_FORK`, so
+  the sweeper starts in each worker (`post_fork`) only; mappers are configured
+  before the fork; the control socket is off (`GUNICORN_CONTROL_SOCKET=true`
+  re-enables it). A worker that hung like this would only have been replaced
+  after `GUNICORN_TIMEOUT`.
+
+### Monitoring
+
+`/internal/metrics` (Prometheus text; each name below is exported as `scanmark_<name>`, with counters suffixed `_total`) — alert on:
+
+| Metric | Meaning |
+|---|---|
+| `redis_breaker_open` (gauge), `redis_breaker_opened`, `redis_short_circuited` | Redis outage in progress / how much traffic skipped it |
+| `redis_breaker_recovered` | recovery events |
+| `session_store_up`, `session_redis_unavailable` | sessions on the cookie fallback |
+| `manual_guard_unavailable` | manual codes refused because Redis is down |
+| `db_pool_exhausted`, `db_unavailable`, `db_pool_wait` | saturation vs. database failure |
+| `campos_outbox_pending`, `campos_outbox_oldest_seconds`, `campos_outbox_failed`, `campos_dead_lettered` | outbox backlog and dead letters |
+| `campos_claim_lost`, `campos_claimed` | lease takeovers (expected after a crash, not in steady state) |
+| `geofence_uncertain`, `geofence_outside` | location refusals by kind |
+
+Logs carry the dependency, the operation and the error class — never
+passwords, tokens, cookies or student coordinates.
 
 ## Capacity architecture
 
@@ -640,8 +779,13 @@ shaped transactions with no session-level state to preserve.
 ## Roles
 
 Only two roles can be self-assigned through the public signup form: **Lecturer**
-and **Course Coordinator**, and only from a `@staff.funaab.edu.ng` address that
-has confirmed its email. The supervisory roles — **HOD**, **Dean**, **DAP** —
+and **Course Coordinator**, and only from a `@staff.<institution>` address that
+has confirmed its email (`STAFF_EMAIL_VERIFICATION`, on by default; CampOS and
+Google sign-in prove the address and need no link). Before deploying this
+release, count staff accounts that never confirmed —
+`SELECT count(*) FROM "user" WHERE lower(role) IN ('lecturer','course coordinator') AND email_verified = FALSE;`
+— they will be asked to confirm at their next password sign-in (the page
+offers to resend the link). See AUTHORIZATION.md for the full role model. The supervisory roles — **HOD**, **Dean**, **DAP** —
 read attendance beyond a single course, so they are never handed out by the
 signup form. They arrive one of two ways:
 

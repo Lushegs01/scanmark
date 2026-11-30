@@ -1,3 +1,4 @@
+alembic==1.20.1
 Authlib==1.6.8
 blinker==1.9.0
 boto3==1.42.56
@@ -25,6 +26,7 @@ itsdangerous==2.2.0
 Jinja2==3.1.6
 jmespath==1.1.0
 limits==5.8.0
+Mako==1.4.3
 MarkupSafe==3.0.3
 msgspec==0.20.0
 ordered-set==4.1.0

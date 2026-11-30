@@ -1196,8 +1196,12 @@
         if (!pending) return;
         transientAttempts += 1;
         if (performance.now() - pending.since > PENDING_GIVE_UP_MS) {
+            // Not "was not recorded": an earlier attempt may have landed with
+            // only its answer lost. Scanning again is safe either way — a
+            // saved scan comes back as "already marked present".
             abandon('ScanMark could not be reached for several minutes, so this scan ' +
-                    'was not recorded. Check your connection, then scan the code again.',
+                    'could not be confirmed. Check your connection, then scan the code ' +
+                    'again — if it was already saved you will see "already marked present".',
                     'danger');
             return;
         }

@@ -46,6 +46,11 @@ refuses everyone". See DEPLOYMENT.md for the budget.
 """
 import os
 
+# Background threads must not exist in the master when it forks (see
+# post_fork). Set before `preload_app` imports the application, which reads it
+# to leave starting them to each worker.
+os.environ['SCANMARK_THREADS_AFTER_FORK'] = '1'
+
 _cpus = os.cpu_count() or 2
 
 # Two processes per core: the work is CPU-bound Python, so parallelism has to
@@ -60,11 +65,26 @@ workers = int(os.environ.get("WEB_CONCURRENCY", max(2, min(12, _cpus * 2))))
 threads = int(os.environ.get("GUNICORN_THREADS", 2))
 worker_class = "gthread"
 
-# Import the app once in the master, then fork. This makes the startup
-# db.create_all()/migration block run exactly once instead of once per
-# worker. app.py calls db.engine.dispose() after init, so each forked
-# worker opens fresh DB connections.
+# Import the app once in the master, then fork, so the boot-time checks
+# (configuration, the read-only schema-version check) run once rather than
+# once per worker. Schema CHANGES are not made here at all: they are the
+# separate `python migrate.py upgrade` release step. app.py calls
+# db.engine.dispose() after init, so each forked worker opens fresh DB
+# connections.
 preload_app = True
+
+# gunicorn 25.1 added a control socket (`gunicornc`), ON by default: an
+# asyncio server on a background thread, started in the master immediately
+# BEFORE it forks the workers. Forking while another thread is part-way
+# through starting up — or writing a log line — copies a lock that thread
+# holds into the child, where nothing will ever release it, and the worker
+# hangs before it boots. Seen in CI as a worker that never logged "Booting
+# worker" after the master's "Control socket listening" line; gunicorn only
+# replaces such a worker after `timeout` (60 s), so in production it is a
+# minute of missing capacity at a deploy. ScanMark does not use gunicornc,
+# so the thread is not started. GUNICORN_CONTROL_SOCKET=true re-enables it.
+control_socket_disable = (os.environ.get('GUNICORN_CONTROL_SOCKET', '').strip().lower()
+                          not in ('1', 'true', 'yes', 'on'))
 
 # Slightly above the typical platform router timeout (30s) so gunicorn
 # isn't the first to abandon a request that queued during a scan burst.
@@ -105,13 +125,18 @@ keepalive = int(os.environ.get("GUNICORN_KEEPALIVE", 75))
 
 def post_fork(server, worker):
     """
-    Restart per-process background threads in each forked worker.
+    Start per-process background threads in each forked worker — and ONLY
+    there.
 
     `preload_app` imports the application in the master and forks; Python
-    threads do not cross fork, so anything started at import time exists only
-    in the master — which never serves a request. The CampOS outbox sweeper is
-    one of those, and without this it would appear to be running (the master
-    has it) while no worker ever swept.
+    threads do not cross fork. The CampOS outbox sweeper used to be started at
+    import too, so it ran in the master as well, and that was not merely
+    wasteful: forking while the master's sweeper held a lock — SQLAlchemy's
+    mapper-configuration mutex, a pool lock, a buffered stream — copied the
+    lock, held, into the new worker, whose first database query then waited on
+    it forever. Reproduced as a worker that booted and then hung its first
+    request. SCANMARK_THREADS_AFTER_FORK (set above) keeps the master free of
+    them; this starts the worker's own.
     """
     try:
         import app as scanmark

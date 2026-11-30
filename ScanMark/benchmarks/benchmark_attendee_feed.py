@@ -18,11 +18,17 @@ import pathlib
 import sys
 import time
 
-os.environ.setdefault('DATABASE_URL', 'sqlite:///:memory:')
+# A file, not :memory: — the schema is created by the migrations, on their
+# own connection, before the app (which only checks it) is imported.
+os.environ.setdefault('DATABASE_URL', 'sqlite:///' + os.path.join(
+    __import__('tempfile').mkdtemp(prefix='scanmark-bench-'), 'bench.db'))
 os.environ.setdefault('SECRET_KEY', 'benchmark-only-secret')
 os.environ.setdefault('SCANMARK_DISABLE_SCHEDULER', '1')
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import schema_version  # noqa: E402
+
+schema_version.upgrade()
 import app as scanmark  # noqa: E402
 from models import Attendance, ClassSession, Course, User, db  # noqa: E402
 

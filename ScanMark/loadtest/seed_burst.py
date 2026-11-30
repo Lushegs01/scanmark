@@ -33,6 +33,11 @@ os.environ.setdefault('SCANMARK_DISABLE_SCHEDULER', '1')
 
 from werkzeug.security import generate_password_hash  # noqa: E402
 
+import schema_version  # noqa: E402
+
+# The app refuses to boot on an unmigrated database; do what a deploy does.
+# (A no-op when the server under test has already been migrated.)
+schema_version.upgrade()
 import app as scanmark  # noqa: E402
 from models import Classroom, Course, User, db, enrollments  # noqa: E402
 

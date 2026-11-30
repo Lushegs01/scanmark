@@ -49,12 +49,46 @@ course, class-session details, timestamp, and a stable external attendance ID
 to CampOS. Transient network, rate-limit, and server failures are retried with
 bounded backoff without delaying the student's scan response.
 
+## Running it
+
+```bash
+pip install -r requirements.txt
+python migrate.py upgrade          # schema changes are an explicit step
+gunicorn --config gunicorn.conf.py app:app
+```
+
+The app never changes its own schema; it refuses to boot until
+`migrate.py upgrade` has brought the database to the current revision.
+
+| Document | Covers |
+|---|---|
+| `MIGRATIONS.md` | creating, applying, checking and rolling back schema migrations; safe deployment order |
+| `DEPLOYMENT.md` | configuration, capacity, health checks, **failure recovery** (Redis, PostgreSQL, network, restarts, outbox) and monitoring |
+| `AUTHORIZATION.md` | roles, tenant boundaries, the endpoint inventory, adding a protected endpoint |
+| `GPS.md` | location acquisition, the geofence decision policy, error states, platform limits, the physical-device test protocol |
+
 ## Tests
 
 ```bash
 pip install -r requirements.txt
 python -m pytest -q
 ```
+
+`conftest.py` migrates the test database before importing the app, exactly as
+a deployment does. Point `DATABASE_URL` at PostgreSQL and
+`SCANMARK_TEST_REDIS_URL` at a scratch Redis database to run against the real
+services; the migration, resilience and scenario tests then also run their
+PostgreSQL-only cases (scratch databases, transactional-DDL rollback, advisory
+locks, statement timeouts, connection limits). The live tests start the real
+gunicorn and a private `redis-server` (skipped if it is not installed).
+
+| File | What it proves |
+|---|---|
+| `test_migrations.py` | fresh install, adoption of today's and older production schemas, idempotency, pending/unknown detection, the boot refusing unmigrated databases, downgrades, failure rollback, concurrent upgrades |
+| `test_resilience.py` | Redis hang/outage/recovery, rate limits enforced during an outage, DB pool exhaustion, statement timeouts, connection limits, a lost response after commit, SIGKILL during CampOS delivery, outbox claim fencing |
+| `test_authorization.py` | cross-institution attacks by every role on every object route and method, supervisory scope, object-level ownership, privilege escalation, CampOS token rejection |
+| `test_gps.py` | the server's geofence decision through both attendance methods |
+| `test_scenarios.py` | a legacy database upgraded, then a class with poor GPS and a cross-tenant attempt, on the real server |
 
 The suite runs on a throwaway SQLite file with no Redis, so it needs no
 services. It covers the CampOS integration (`test_campos_integration.py`) and
@@ -175,8 +209,7 @@ never touches courses, enrolment, the geofence or `/mark_attendance`.
    check-ins for good (recorded in the audit log). Download the CSV first if
    you need the list.
 
-The tables are created by the existing startup `db.create_all()`; there is no
-migration step.
+The tables are part of the versioned schema (see `MIGRATIONS.md`).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

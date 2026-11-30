@@ -1,10 +1,12 @@
 """
 Shared pytest fixtures for the ScanMark route tests.
 
-`app.py` does its schema work at import time (db.create_all(), the idempotent
-column migrations, the legacy-attendance backfill), so the environment has to
-be in place BEFORE the module is imported. Everything here therefore configures
-os.environ first and imports the app lazily inside a session fixture.
+`app.py` reads its configuration and checks the schema version at import
+time, so the environment has to be in place — and the database migrated —
+BEFORE the module is imported. Everything here therefore configures os.environ
+first, runs `schema_version.upgrade()` (the same code path as
+`python migrate.py upgrade`), and imports the app lazily inside a session
+fixture.
 
 The suite runs on a throwaway SQLite file and no Redis, so CI needs no services.
 """
@@ -36,6 +38,13 @@ os.environ.setdefault('GEOFENCE_RADIUS_M', '100')
 os.environ.setdefault('MIN_PASSWORD_LENGTH', '10')
 
 VALID_PASSWORD = 'correct-horse-9'
+
+# The application no longer changes its own schema at import; it refuses to
+# boot against a database that is not at the migrations' head. So the suite
+# does what a deployment does: run the migration step first, then import.
+import schema_version  # noqa: E402
+
+schema_version.upgrade(os.environ['DATABASE_URL'])
 
 
 @pytest.fixture(scope='session')

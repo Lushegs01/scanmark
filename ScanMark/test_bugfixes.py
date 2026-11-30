@@ -657,11 +657,22 @@ class TestMigrationFailuresAreFatal:
         CONFLICT with no matching constraint — a 500 per student, for the
         whole class.
         """
+        # Updated when migrations moved out of the boot (see test_migrations.py
+        # for the behavioural tests): the invariant is unchanged — a process
+        # never serves against a schema that is not fully migrated — but it is
+        # now enforced in two places instead of one:
+        #   * `migrate.py upgrade` exits non-zero on any failed step, and on
+        #     PostgreSQL the failed revision is rolled back entirely;
+        #   * the web process refuses to boot unless the database is at head.
         source = open('app.py', encoding='utf-8').read()
-        assert '_fatal_migration' in source
-        # The three swallow-and-continue prints are gone.
-        assert 'Index creation failed (will retry next boot)' not in source
-        assert 'Duplicate-attendance cleanup failed' not in source
+        assert 'schema_version.require_current_schema(db.engine)' in source
+        assert 'raise StartupError(f"CRITICAL: {_schema_error}")' in source
+        import glob
+        for path in [*glob.glob('migrations/versions/*.py'), 'app.py']:
+            text = open(path, encoding='utf-8').read()
+            # The swallow-and-continue prints never come back.
+            assert 'will retry next boot' not in text, path
+            assert 'Duplicate-attendance cleanup failed' not in text, path
 
     def test_the_unique_scan_index_exists(self, appmod):
         from models import db
@@ -1508,8 +1519,8 @@ class TestTheOfflineQueueTellsTheTruth:
 class TestUpgradingAnExistingDatabase:
     """
     The migration path from the schema that is in production today. Run in a
-    subprocess against a throwaway file, because it is the *boot* that has to
-    do the work.
+    subprocess against a throwaway file: `migrate.py upgrade` (the deployment
+    step that now does the work) followed by a real `import app`.
     """
 
     LEGACY_SCHEMA = '''
@@ -1562,12 +1573,19 @@ class TestUpgradingAnExistingDatabase:
                            FLASK_ENV='testing',
                            DATABASE_URL=f'sqlite:///{database}')
         environment.pop('REDIS_URL', None)
+        here = os.path.dirname(os.path.abspath(__file__))
+        # The deployment sequence: the explicit migration step, THEN the web
+        # process boots (and only checks the version). Importing the app no
+        # longer upgrades a database by itself — see test_migrations.py.
+        migrated = subprocess.run(
+            [sys.executable, 'migrate.py', 'upgrade'], cwd=here,
+            env=environment, capture_output=True, text=True, timeout=180)
+        assert migrated.returncode == 0, migrated.stdout + migrated.stderr
         result = subprocess.run(
-            [sys.executable, '-c', 'import app'],
-            cwd=os.path.dirname(os.path.abspath(__file__)),
+            [sys.executable, '-c', 'import app'], cwd=here,
             env=environment, capture_output=True, text=True, timeout=180)
         assert result.returncode == 0, result.stdout + result.stderr
-        return database, result.stdout
+        return database, migrated.stdout + result.stdout
 
     def test_an_existing_database_upgrades_without_losing_anything(self, tmp_path):
         import sqlite3
@@ -1758,11 +1776,15 @@ class TestUpgradingAnExistingDatabase:
                            FLASK_ENV='testing',
                            DATABASE_URL=f'sqlite:///{database}')
         environment.pop('REDIS_URL', None)
-        second = subprocess.run([sys.executable, '-c', 'import app'],
-                                cwd=os.path.dirname(os.path.abspath(__file__)),
-                                env=environment, capture_output=True, text=True,
-                                timeout=180)
+        here = os.path.dirname(os.path.abspath(__file__))
+        second = subprocess.run([sys.executable, 'migrate.py', 'upgrade'],
+                                cwd=here, env=environment, capture_output=True,
+                                text=True, timeout=180)
         assert second.returncode == 0, second.stdout + second.stderr
+        rebooted = subprocess.run([sys.executable, '-c', 'import app'],
+                                  cwd=here, env=environment, capture_output=True,
+                                  text=True, timeout=180)
+        assert rebooted.returncode == 0, rebooted.stdout + rebooted.stderr
         assert 'Rebuilding `course`' not in second.stdout
         assert '[MIGRATION] Added' not in second.stdout
 
