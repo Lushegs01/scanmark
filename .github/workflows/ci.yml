@@ -46,7 +46,11 @@ jobs:
                              performance.py conftest.py \
                              test_app.py test_performance.py test_bugfixes.py test_auth.py \
                              test_scan_limits.py test_scan_validation.py \
-                             test_student_journey.py test_manual_code.py tools/*.py \
+                             test_student_journey.py test_manual_code.py \
+                             schema_version.py migrate.py migrations/env.py \
+                             migrations/versions/*.py test_migrations.py \
+                             test_resilience.py test_authorization.py \
+                             test_gps.py tools/*.py \
                              benchmarks/*.py loadtest/*.py loadtest/journey/*.py \
                              e2e/*.py
 
@@ -72,6 +76,7 @@ jobs:
           FLASK_ENV: ci
           SCANMARK_DISABLE_SCHEDULER: "1"
         run: |
+          python migrate.py upgrade
           python -c "
           import os, app
           env = app.app.jinja_env
@@ -80,21 +85,40 @@ jobs:
           print(f'{len(os.listdir(\"templates\"))} templates compile')
           "
 
-      - name: Import the app (runs create_all + migrations + backfill)
+      # Schema changes are an explicit step now (migrate.py), never a side
+      # effect of importing the app. These steps are the deployment sequence:
+      # the boot must REFUSE an unmigrated database, the migration must
+      # bring it to head, and a second migration run must change nothing.
+      - name: The app refuses to boot on an unmigrated database
         env:
           SECRET_KEY: ci-secret-key
           DATABASE_URL: sqlite:///ci-boot.db
           FLASK_ENV: ci
-        run: python -c "import app; print('boot ok')"
+        run: |
+          if python -c "import app" 2>/tmp/boot.log; then
+            echo "booted without migrations"; exit 1
+          fi
+          grep -q "migrate.py upgrade" /tmp/boot.log && echo "refused, as intended"
 
-      # A second import over the same file exercises the idempotent migration
-      # and backfill path that every real redeploy takes.
-      - name: Import a second time on the same database
+      - name: Migrate a fresh database, then boot
         env:
           SECRET_KEY: ci-secret-key
           DATABASE_URL: sqlite:///ci-boot.db
           FLASK_ENV: ci
-        run: python -c "import app; print('reboot ok')"
+        run: |
+          python migrate.py upgrade
+          python migrate.py check
+          python -c "import app; print('boot ok')"
+
+      - name: Migrate a second time on the same database (no-op)
+        env:
+          SECRET_KEY: ci-secret-key
+          DATABASE_URL: sqlite:///ci-boot.db
+          FLASK_ENV: ci
+        run: |
+          python migrate.py upgrade | tee /tmp/second.log
+          ! grep -q "\[MIGRATION\]" /tmp/second.log
+          python -c "import app; print('reboot ok')"
 
       - name: Run the test suite
         run: python -m pytest -q
@@ -156,6 +180,9 @@ jobs:
           WEB_CONCURRENCY: "2"
           GUNICORN_CMD_ARGS: "-b 127.0.0.1:8100"
         run: |
+          # The release step, exactly as a deploy runs it, before traffic.
+          python migrate.py upgrade
+          python migrate.py check
           gunicorn --config gunicorn.conf.py app:app &
           for _ in $(seq 1 30); do
             # /livez is the process probe; /healthz reaches Postgres and Redis

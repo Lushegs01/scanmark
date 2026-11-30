@@ -63,7 +63,8 @@ function digitsBeforeCaret(text, caret) {
 }
 
 const LOCATION_REFUSALS = new Set(['outside_geofence', 'imprecise_location', 'stale_location']);
-const BUSY_OUTCOMES = new Set(['admission_throttled', 'database_saturated']);
+const BUSY_OUTCOMES = new Set(['admission_throttled', 'database_saturated',
+                               'database_unavailable']);
 const TERMINAL_OUTCOMES = new Set([
     'not_enrolled', 'not_student', 'session_ended', 'course_archived',
     'manual_code_disabled', 'wrong_user', 'not_authenticated',
@@ -467,6 +468,37 @@ if (typeof document !== 'undefined') (function () {
         setBusy(false);
     }
 
+    /**
+     * After an interruption whose outcome is unknown (the connection dropped
+     * mid-request, or the server could not confirm), ask the server what it
+     * holds instead of guessing. The sessions list carries `already_marked`
+     * straight from the register, so this turns "unconfirmed" into either a
+     * real confirmation or a clear "submit again" — never a false success.
+     */
+    let confirmation = null;
+    function confirmWhenOnline(submission) {
+        if (confirmation) return;
+        const check = async () => {
+            window.removeEventListener('online', check);
+            confirmation = null;
+            await loadSessions(true);
+            const list = Array.isArray(sessions) ? sessions : [];
+            const target = submission.sessionId
+                ? list.find(entry => String(entry.session_id) === String(submission.sessionId))
+                : (list.length === 1 ? list[0] : null);
+            if (target && target.already_marked && !inFlight) {
+                show(`Confirmed: you are marked present for ${target.course_code}.`, 'success',
+                     [target.marked_at_local ? `Recorded at ${target.marked_at_local}` : 'Recorded']);
+            }
+        };
+        confirmation = check;
+        if (navigator.onLine === false) {
+            window.addEventListener('online', check);
+        } else {
+            setTimeout(check, 2000);
+        }
+    }
+
     function succeed(payload) {
         finish();
         const course = payload.course_code || 'your class';
@@ -519,10 +551,16 @@ if (typeof document !== 'undefined') (function () {
                 await sleep(1500);
                 return run(submission);
             }
+            // The request may have reached the server before the connection
+            // dropped, so "not recorded" would be a guess — sometimes a false
+            // one. Say what is actually known, and find out for real as soon
+            // as there is a connection to ask over.
             finish();
-            show('No connection — your attendance was NOT recorded.', 'danger',
-                 ['Check your signal, then press Submit Code again. If the code on the ' +
-                  'screen has changed, enter the new one.']);
+            show('Connection lost — we could not confirm your attendance yet.', 'warning',
+                 ['Checking with ScanMark as soon as your signal returns. If it was not ' +
+                  'saved, press Submit Code again (enter the new code if it has changed). ' +
+                  'Trying again can never mark you twice.']);
+            confirmWhenOnline(submission);
             return;
         }
 
@@ -530,8 +568,9 @@ if (typeof document !== 'undefined') (function () {
         if (!contentType.includes('application/json')) {
             finish();
             if (response.status >= 500 || response.status === 429) {
-                show('ScanMark is busy — your attendance was not recorded. Try again in a moment.',
-                     'warning');
+                show('ScanMark is busy — your attendance could not be confirmed. Try again in ' +
+                     'a moment; trying again can never mark you twice.', 'warning');
+                confirmWhenOnline(submission);
             } else {
                 show('Your session has expired. Reload this page, then enter the code again.',
                      'danger');
@@ -652,8 +691,9 @@ if (typeof document !== 'undefined') (function () {
                 return;
             }
             finish();
-            show('ScanMark is very busy — your attendance was not recorded yet.', 'warning',
+            show('ScanMark is very busy — your attendance is not confirmed yet.', 'warning',
                  ['Press Submit Code again in a moment, or scan the QR code.']);
+            confirmWhenOnline(submission);
             return;
         }
         case 'terminal':
@@ -662,7 +702,8 @@ if (typeof document !== 'undefined') (function () {
             return;
         default:
             finish();
-            show(message, 'danger', ['Your attendance was not recorded. Please try again.']);
+            show(message, 'danger', ['Your attendance could not be confirmed. Please try again.']);
+            confirmWhenOnline(submission);
         }
     }
 

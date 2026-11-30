@@ -320,6 +320,13 @@ class Attendance(db.Model):
     campos_attempts = db.Column(db.Integer, nullable=False, default=0,
                                 server_default='0')
     campos_next_attempt_at = db.Column(db.DateTime, nullable=True)
+    # Fencing token for the sweeper's lease (migration 0002). Written by the
+    # claim together with a short lease deadline in campos_next_attempt_at,
+    # then committed — no lock is held while CampOS is being called. Every
+    # later write about the row is conditional on the token still matching,
+    # so a sweeper whose lease lapsed cannot overwrite the winner's outcome,
+    # and a worker killed mid-delivery just lets the lease expire.
+    campos_claim_token = db.Column(db.String(32), nullable=True)
 
     # How the student proved they were reading the projector: 'qr' (scanned
     # the QR code) or 'manual_code' (typed the rotating eight-digit code

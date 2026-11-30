@@ -1333,18 +1333,33 @@ class TestSubmissionMethodMigration:
                if key not in ('REDIS_URL', 'SCANMARK_TEST_REDIS_URL')}
         env.update(SECRET_KEY='migration-test', DATABASE_URL=database_url,
                    FLASK_ENV='testing', SCANMARK_DISABLE_SCHEDULER='1')
-        result = subprocess.run([sys.executable, '-c', 'import app'], cwd=os.path.dirname(__file__),
+        here = os.path.dirname(os.path.abspath(__file__))
+        # The deployment step, then the boot (which only checks the version).
+        migrated = subprocess.run([sys.executable, 'migrate.py', 'upgrade'], cwd=here,
+                                  env=env, capture_output=True, text=True, timeout=120)
+        assert migrated.returncode == 0, migrated.stdout[-2000:] + migrated.stderr[-2000:]
+        result = subprocess.run([sys.executable, '-c', 'import app'], cwd=here,
                                 env=env, capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stdout[-2000:] + result.stderr[-2000:]
-        return result.stdout
+        return migrated.stdout + result.stdout
 
     def test_an_existing_database_is_upgraded_in_place(self, tmp_path):
         import sqlite3
         path = tmp_path / 'legacy.db'
         url = f'sqlite:///{path}'
-        self._boot(url)                         # today's schema...
+        # Last release's schema is the frozen baseline (what its import-time
+        # create_all built), not today's head, which carries later revisions.
+        import subprocess, sys, os
+        base = subprocess.run([sys.executable, 'migrate.py', 'upgrade', '0001_baseline'],
+                              cwd=os.path.dirname(os.path.abspath(__file__)),
+                              env=dict(os.environ, DATABASE_URL=url),
+                              capture_output=True, text=True, timeout=120)
+        assert base.returncode == 0, base.stderr[-2000:]
         with sqlite3.connect(path) as conn:     # ...rolled back to last release's
             conn.execute('ALTER TABLE attendance DROP COLUMN submission_method')
+            # Last release recorded no schema version at all; that is what
+            # makes the first `migrate.py upgrade` adopt it in place.
+            conn.execute('DROP TABLE alembic_version')
             conn.execute("INSERT INTO user (id, full_name, email, password, role, institution) "
                          "VALUES (1, 'Coord', 'c@staff.x.edu', '!', 'course coordinator', ''),"
                          "       (2, 'Stu', 's@x.edu', '!', 'student', '')")

@@ -60,10 +60,12 @@ workers = int(os.environ.get("WEB_CONCURRENCY", max(2, min(12, _cpus * 2))))
 threads = int(os.environ.get("GUNICORN_THREADS", 2))
 worker_class = "gthread"
 
-# Import the app once in the master, then fork. This makes the startup
-# db.create_all()/migration block run exactly once instead of once per
-# worker. app.py calls db.engine.dispose() after init, so each forked
-# worker opens fresh DB connections.
+# Import the app once in the master, then fork, so the boot-time checks
+# (configuration, the read-only schema-version check) run once rather than
+# once per worker. Schema CHANGES are not made here at all: they are the
+# separate `python migrate.py upgrade` release step. app.py calls
+# db.engine.dispose() after init, so each forked worker opens fresh DB
+# connections.
 preload_app = True
 
 # Slightly above the typical platform router timeout (30s) so gunicorn

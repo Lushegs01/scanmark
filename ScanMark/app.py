@@ -25,7 +25,7 @@ from flask_login import LoginManager, login_user, login_required, logout_user, c
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import event, func, inspect, literal, or_, select
 from sqlalchemy.exc import (
-    IntegrityError, OperationalError, ProgrammingError,
+    DBAPIError, IntegrityError, InterfaceError, OperationalError, ProgrammingError,
     # NOT the builtin of the same name: SQLAlchemy raises its own class when a
     # request waits out pool_timeout for a connection.
     TimeoutError as PoolTimeoutError,
@@ -34,6 +34,8 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import joinedload
 from sqlalchemy.pool import Pool
 import redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from flask.sessions import SecureCookieSessionInterface
 from flask_session import Session
 from itsdangerous import URLSafeTimedSerializer
@@ -74,6 +76,8 @@ from mailconfig import BREVO, resolve_mail_settings
 from mailer import (MailSendError, check_sender_validated, describe_key_shape,
                     send_via_brevo)
 from performance import BoundedExecutor, InstrumentedQueuePool, runtime_metrics
+import schema_version
+from resilience import CircuitBreaker
 from manual_code import (
     EXPIRED as MANUAL_CODE_EXPIRED,
     GuardLimits,
@@ -802,7 +806,19 @@ if redis_url:
         socket_keepalive=True,
         # Recycle a connection that has been idle across a proxy's idle cut.
         health_check_interval=int(os.environ.get('REDIS_HEALTH_CHECK_INTERVAL', 30)),
-        retry_on_timeout=True,
+        # NO inline retries. Measured against a Redis that accepts and never
+        # answers, the old `retry_on_timeout=True` made one command cost 8 s
+        # at a 2 s timeout: redis-py re-runs the whole connect handshake
+        # (PING + CLIENT SETINFO, each waiting a full timeout) on every retry,
+        # and it counts a handshake timeout as a ConnectionError, so even
+        # "retry connection errors only" still doubled it. With no retries a
+        # command costs at most one REDIS_SOCKET_TIMEOUT, and every caller
+        # sits behind `redis_breaker`, which skips Redis entirely until its
+        # next jittered probe. Recovery after a Redis restart is that probe:
+        # the first command on a dead pooled socket fails fast, the breaker
+        # opens for about a second, and the next probe reconnects.
+        retry=Retry(NoBackoff(), 0),
+        retry_on_timeout=False,
     )
     redis_client = redis.Redis(connection_pool=redis_pool)
 
@@ -1036,14 +1052,24 @@ limiter = Limiter(
     app=app,
     key_func=user_based_rate_limit_key,
     storage_uri=limiter_storage,
+    # The application's own bounded pool (2 s timeouts, bounded size). Left to
+    # itself the limits library opens its OWN pool from the URL with no socket
+    # timeout at all, so a hung Redis would hold every rate-limited request —
+    # /login, /mark_attendance — until the kernel gave up on the socket.
+    storage_options=({'connection_pool': redis_pool} if redis_pool is not None else {}),
     default_limits=[_default_rate_limits],
-    # Fail OPEN when the counter store is unreachable. Flask-Limiter's default
-    # is to raise, which turns a Redis outage into a 500 on every rate-limited
-    # route — including /mark_attendance. A rate limiter exists to shape load,
-    # not to be a second thing that can take attendance down; losing the
-    # counters costs enforcement for the duration of the outage, and that is
-    # strictly the lesser failure. It is the same choice `admit_scan` already
-    # makes explicitly, and for the same reason.
+    # When the shared counters are unreachable, ENFORCE THE SAME LIMITS
+    # in-process rather than none. The old setting (swallow_errors alone)
+    # failed open on every route, so a Redis outage quietly switched off the
+    # brute-force limits on /login, /signup and password reset — exactly the
+    # controls an attacker would want gone. With the fallback each worker
+    # counts on its own (a limit of N becomes at most N x workers, bounded
+    # and logged), and Flask-Limiter re-probes Redis with exponential backoff
+    # and returns to the shared counters by itself when it recovers.
+    #
+    # swallow_errors stays on for the residual case (the fallback itself
+    # failing), because a limiter fault must not take attendance down.
+    in_memory_fallback_enabled=True,
     swallow_errors=True,
 )
 print(f"🛡️ Rate Limiter Active (Storage: {limiter_storage.split(':')[0]})")
@@ -1568,6 +1594,44 @@ _require_in_production(
     override_env='ALLOW_SQLITE_IN_PRODUCTION',
 )
 
+def _postgres_connect_args():
+    """
+    Server-side time limits for every connection this process opens.
+
+    Without them, three failure shapes each hold a request slot (and a pooled
+    connection) for as long as the platform lets the request live:
+
+    * connect_timeout — a database host that has gone away without refusing
+      (a black-holed network path, a failover in progress) makes connect()
+      wait for the kernel's TCP timeout, minutes, not the pool's 10 s.
+    * statement_timeout — one runaway query, or a query queued behind a
+      lock, runs until gunicorn kills the whole worker at GUNICORN_TIMEOUT.
+      Kept below that timeout so the request gets a controlled 503 and a
+      rolled-back transaction instead of a SIGKILLed worker.
+    * idle_in_transaction_session_timeout — a transaction left open by a
+      bug holds its row locks indefinitely; End Class would wait on it.
+
+    Each is configurable; 0 disables one. Behind PgBouncer in TRANSACTION
+    mode, startup `options` are refused unless PgBouncer lists `options` in
+    ignore_startup_parameters — set DB_STATEMENT_TIMEOUT_MS=0 and
+    DB_IDLE_IN_TRANSACTION_TIMEOUT_MS=0 there and set the limits on the role
+    instead (ALTER ROLE ... SET statement_timeout = ...).
+    """
+    args = {'connect_timeout': max(1, int(os.environ.get('DB_CONNECT_TIMEOUT', 5)))}
+    gunicorn_timeout_ms = int(os.environ.get('GUNICORN_TIMEOUT', 60)) * 1000
+    statement_ms = int(os.environ.get('DB_STATEMENT_TIMEOUT_MS',
+                                      min(30000, max(1000, gunicorn_timeout_ms - 5000))))
+    idle_ms = int(os.environ.get('DB_IDLE_IN_TRANSACTION_TIMEOUT_MS', 60000))
+    options = []
+    if statement_ms > 0:
+        options.append(f'-c statement_timeout={statement_ms}')
+    if idle_ms > 0:
+        options.append(f'-c idle_in_transaction_session_timeout={idle_ms}')
+    if options:
+        args['options'] = ' '.join(options)
+    return args
+
+
 if _is_postgres_uri(_db_uri):
     # ------------------------------------------------------------------
     # THE CONNECTION BUDGET
@@ -1606,7 +1670,8 @@ if _is_postgres_uri(_db_uri):
         # scan path turns into Retry-After) is strictly better than holding a
         # request slot for half a minute to eventually answer nobody.
         "pool_timeout": float(os.environ.get('DB_POOL_TIMEOUT', 10)),
-        "pool_pre_ping": True     # 🚨 THE FIX: Silently tests the connection before running a query
+        "pool_pre_ping": True,    # Tests a pooled connection before handing it out
+        "connect_args": _postgres_connect_args(),
     }
 else:
     # SQLite fallback. Fine for local dev, NOT for a real class load:
@@ -2048,10 +2113,64 @@ def calculate_distance(lat1, lon1, lat2, lon2):
 # FIX #4: Class locations stored in Redis, not a global dict
 # ------------------------------------------------------------------
 
+class RedisCircuitOpen(redis.ConnectionError):
+    """Redis was skipped because it recently failed (see redis_breaker).
+
+    A ConnectionError subclass on purpose: every caller already handles
+    `redis.RedisError` with its fallback, so a skipped call takes exactly the
+    path a failed one would — just without waiting out a timeout first.
+    """
+
+
+def _redis_breaker_opened(name, error, backoff, first):
+    runtime_metrics.increment('redis.breaker_opened')
+    runtime_metrics.gauge('redis.breaker_open', 1)
+    log = app.logger.warning if first else app.logger.info
+    log('Redis unavailable (%s); skipping Redis for %.1fs before probing '
+        'again. Caches recompute, the classroom pin is rebuilt from the '
+        'database, manual codes fail closed.', error, backoff)
+
+
+def _redis_breaker_closed(name):
+    runtime_metrics.increment('redis.breaker_recovered')
+    runtime_metrics.gauge('redis.breaker_open', 0)
+    app.logger.warning('Redis is answering again; normal operation resumed')
+
+
+#: One per process. Exponential backoff with jitter between probes, from
+#: REDIS_BREAKER_BASE_SECONDS up to REDIS_BREAKER_CAP_SECONDS.
+redis_breaker = CircuitBreaker(
+    'redis',
+    base_seconds=float(os.environ.get('REDIS_BREAKER_BASE_SECONDS', 1)),
+    cap_seconds=float(os.environ.get('REDIS_BREAKER_CAP_SECONDS', 30)),
+    on_open=_redis_breaker_opened, on_close=_redis_breaker_closed)
+
+
 def _redis_timed(operation, function, *args, **kwargs):
+    """
+    Every application Redis call goes through here: timed, and behind the
+    breaker, so an outage costs one bounded timeout per backoff window.
+    """
+    if not redis_breaker.allow():
+        runtime_metrics.increment('redis.short_circuited')
+        raise RedisCircuitOpen('Redis is unavailable (circuit open)')
     started = time.perf_counter()
     try:
-        return function(*args, **kwargs)
+        result = function(*args, **kwargs)
+    except (redis.ConnectionError, redis.TimeoutError) as error:
+        redis_breaker.record_failure(error)
+        raise
+    except redis.RedisError:
+        # Redis ANSWERED (with an error such as NOSCRIPT or WRONGTYPE): the
+        # dependency is up, whatever the caller does about the reply.
+        redis_breaker.record_success()
+        raise
+    except BaseException:
+        redis_breaker.release_probe()
+        raise
+    else:
+        redis_breaker.record_success()
+        return result
     finally:
         runtime_metrics.observe_ms(
             f'redis.{operation}', (time.perf_counter() - started) * 1000
@@ -6310,23 +6429,76 @@ def _campos_payload(row):
     }
 
 
-def _campos_mark(attendance_id, state, attempts=None, next_attempt_at=None):
-    """Record the outcome of one delivery attempt. Never raises."""
-    values = {'campos_state': state}
+#: How long a sweeper's claim on one outbox row lasts before another instance
+#: may take it over. Renewed immediately before each delivery, so it only has
+#: to outlast ONE delivery (3 bounded attempts x the CampOS timeout), not a
+#: whole batch. A worker killed mid-delivery is recovered this long after.
+CAMPOS_CLAIM_LEASE_SECONDS = max(5.0, float(
+    os.environ.get('CAMPOS_CLAIM_LEASE_SECONDS', 120)))
+
+
+def _campos_owned(attendance_table, attendance_id, claim_token):
+    """WHERE clause: still pending, and still ours to write."""
+    owner = (attendance_table.c.campos_claim_token.is_(None) if claim_token is None
+             else attendance_table.c.campos_claim_token == claim_token)
+    return (attendance_table.c.id == attendance_id,
+            attendance_table.c.campos_state == 'pending', owner)
+
+
+def _campos_mark(attendance_id, state, attempts=None, next_attempt_at=None,
+                 claim_token=None):
+    """
+    Record the outcome of one delivery attempt. Never raises.
+
+    Conditional on the row still being 'pending' AND still owned by the
+    caller's claim (claim_token None = the immediate in-process attempt,
+    which owns a row only until a sweeper claims it). 'sent' and 'failed' are
+    therefore terminal: a late writer can never resurrect a delivered row as
+    pending, or overwrite the outcome recorded by the instance that took the
+    row over. Returns True when the outcome was recorded.
+    """
+    table = Attendance.__table__
+    values = {'campos_state': state, 'campos_claim_token': None,
+              'campos_next_attempt_at': next_attempt_at}
     if attempts is not None:
         values['campos_attempts'] = attempts
-    values['campos_next_attempt_at'] = next_attempt_at
     try:
-        db.session.execute(
-            Attendance.__table__.update()
-            .where(Attendance.id == attendance_id)
-            .values(**values))
+        updated = db.session.execute(
+            table.update().where(*_campos_owned(table, attendance_id, claim_token))
+            .values(**values)).rowcount
         db.session.commit()
     except Exception:                                    # noqa: BLE001
         db.session.rollback()
         runtime_metrics.increment('campos.state_write_errors')
         app.logger.exception('Could not record CampOS state for attendance %s',
                              attendance_id)
+        return False
+    if not updated:
+        runtime_metrics.increment('campos.claim_lost')
+        app.logger.warning(
+            'CampOS outcome %r for attendance %s not recorded: the row is no '
+            'longer ours (delivered, or claimed by another instance). The '
+            'delivery is idempotent on externalId, so this is not a duplicate.',
+            state, attendance_id)
+    return bool(updated)
+
+
+def _campos_renew_claim(attendance_id, claim_token):
+    """Extend our lease right before calling CampOS; False if we lost it."""
+    table = Attendance.__table__
+    try:
+        updated = db.session.execute(
+            table.update().where(*_campos_owned(table, attendance_id, claim_token))
+            .values(campos_next_attempt_at=_utcnow() + timedelta(
+                seconds=CAMPOS_CLAIM_LEASE_SECONDS))).rowcount
+        db.session.commit()
+    except Exception:                                    # noqa: BLE001
+        db.session.rollback()
+        runtime_metrics.increment('campos.state_write_errors')
+        app.logger.exception('Could not renew the CampOS claim on attendance %s',
+                             attendance_id)
+        return False
+    return bool(updated)
 
 
 def _deliver_campos_row(row, inline_retries=3):
@@ -6343,6 +6515,13 @@ def _deliver_campos_row(row, inline_retries=3):
     arriving. Retries belong to the sweeper, which runs off the burst.
     """
     attempts = (row.get('campos_attempts') or 0) + 1
+    claim_token = row.get('claim_token')
+    if claim_token is not None and not _campos_renew_claim(
+            row['attendance_id'], claim_token):
+        # Another instance took this row over (our lease lapsed during a slow
+        # batch). Delivering it too would be the duplicate this guards.
+        runtime_metrics.increment('campos.claim_lost')
+        return False
     started = time.perf_counter()
     try:
         report_attendance_event(_campos_payload(row), attempts=inline_retries)
@@ -6358,20 +6537,23 @@ def _deliver_campos_row(row, inline_retries=3):
             app.logger.error(
                 'CampOS delivery dead-lettered after %s attempts '
                 '(attendance id %s): %s', attempts, row['attendance_id'], error)
-            _campos_mark(row['attendance_id'], 'failed', attempts, None)
+            _campos_mark(row['attendance_id'], 'failed', attempts, None,
+                         claim_token=claim_token)
             return True
         retry_at = _utcnow() + timedelta(
             seconds=_campos_backoff_seconds(attempts))
         app.logger.warning(
             'CampOS delivery attempt %s failed for attendance %s, retrying '
             'at %s: %s', attempts, row['attendance_id'], retry_at, error)
-        _campos_mark(row['attendance_id'], 'pending', attempts, retry_at)
+        _campos_mark(row['attendance_id'], 'pending', attempts, retry_at,
+                     claim_token=claim_token)
         return False
     runtime_metrics.observe_ms('campos.delivery',
                                (time.perf_counter() - started) * 1000)
     runtime_metrics.increment('campos.delivered')
     _campos_record_success()
-    _campos_mark(row['attendance_id'], 'sent', attempts, None)
+    _campos_mark(row['attendance_id'], 'sent', attempts, None,
+                 claim_token=claim_token)
     return True
 
 
@@ -6402,15 +6584,49 @@ def report_attendance_to_campos(row):
 
 def _claim_campos_batch(limit):
     """
-    Take ownership of up to `limit` overdue rows.
+    Take ownership of up to `limit` overdue rows, as a committed LEASE.
 
-    FOR UPDATE SKIP LOCKED is what makes this safe with many instances: two
-    sweepers running at the same moment take disjoint sets instead of
-    fighting over the same rows or blocking each other. Without it, running
-    more than one instance would either double-deliver or serialise.
+    FOR UPDATE SKIP LOCKED makes the selection safe with many instances (two
+    sweepers take disjoint sets instead of blocking each other), but a row
+    lock only lasts as long as its transaction — and the first outcome this
+    sweeper committed used to end that transaction, releasing the locks on
+    the rest of the batch while it was still delivering them. So the lock is
+    now held only for the instant it takes to stamp each row with a random
+    claim token and a lease deadline, and then committed:
+
+      * no transaction (and no pooled connection) is held open across the
+        outbound HTTP calls;
+      * another sweeper cannot select the rows until the lease runs out,
+        and every later write is fenced on the token (see _campos_mark);
+      * a worker that dies mid-batch needs no cleanup: its leases expire and
+        the next sweep, on any instance, picks the rows up.
     """
     now = _utcnow()
     claim = (
+        select(Attendance.id)
+        .where(Attendance.campos_state == 'pending',
+               Attendance.campos_next_attempt_at.is_not(None),
+               Attendance.campos_next_attempt_at <= now)
+        .order_by(Attendance.campos_next_attempt_at.asc())
+        .limit(limit)
+    )
+    if db.session.get_bind().dialect.name == 'postgresql':
+        claim = claim.with_for_update(skip_locked=True)
+    ids = list(db.session.execute(claim).scalars())
+    if not ids:
+        db.session.rollback()
+        return []
+    claim_token = secrets.token_hex(16)
+    table = Attendance.__table__
+    db.session.execute(
+        table.update()
+        .where(table.c.id.in_(ids), table.c.campos_state == 'pending')
+        .values(campos_claim_token=claim_token,
+                campos_next_attempt_at=now + timedelta(
+                    seconds=CAMPOS_CLAIM_LEASE_SECONDS)))
+    db.session.commit()
+
+    rows = db.session.execute(
         select(Attendance.id, Attendance.session_id, Attendance.campos_attempts,
                Attendance.timestamp,
                User.matric_no, User.email,
@@ -6419,15 +6635,11 @@ def _claim_campos_batch(limit):
         .join(User, User.id == Attendance.student_id)
         .join(Course, Course.id == Attendance.course_id)
         .outerjoin(ClassSession, ClassSession.id == Attendance.session_id)
-        .where(Attendance.campos_state == 'pending',
-               Attendance.campos_next_attempt_at.is_not(None),
-               Attendance.campos_next_attempt_at <= now)
-        .order_by(Attendance.campos_next_attempt_at.asc())
-        .limit(limit)
-    )
-    if db.session.get_bind().dialect.name == 'postgresql':
-        claim = claim.with_for_update(skip_locked=True, of=Attendance)
-    rows = db.session.execute(claim).mappings().all()
+        .where(Attendance.campos_claim_token == claim_token)
+        .order_by(Attendance.id.asc())
+    ).mappings().all()
+    db.session.commit()
+    runtime_metrics.increment('campos.claimed', len(rows))
     return [{
         'attendance_id': row['id'],
         'session_id': row['session_id'],
@@ -6438,6 +6650,7 @@ def _claim_campos_batch(limit):
         'course_title': row['title'],
         'session_title': row['session_title'],
         'scanned_at_iso': (row['timestamp'] or now).isoformat() + 'Z',
+        'claim_token': claim_token,
     } for row in rows]
 
 
@@ -6480,7 +6693,8 @@ def _campos_sweeper_should_run():
     if redis_client is None:
         return True
     try:
-        return bool(redis_client.set(
+        return bool(_redis_timed(
+            'sweeper_lease', redis_client.set,
             'campos:sweeper:lease', _INSTANCE_ID, nx=True,
             px=int(CAMPOS_SWEEP_INTERVAL_SECONDS * 1000 * 0.9)))
     except redis.RedisError:
@@ -6529,6 +6743,8 @@ def _prime_metrics():
         'password.shed', 'password.shed_responses',
         'db.pool.exhausted',
         'session.redis_unavailable', 'session.redis_save_failed',
+        'redis.breaker_opened', 'redis.breaker_recovered', 'redis.short_circuited',
+        'campos.claim_lost', 'campos.claimed', 'db.unavailable',
         'redis.location_errors', 'redis.qr_cache_errors',
         'redis.feed_cache_errors', 'redis.invalidation_errors',
         'scan.admission.shed', 'scan.admission.errors',
@@ -6545,6 +6761,7 @@ def _prime_metrics():
         ('campos.outbox_failed', 0),
         ('campos.outbox_oldest_seconds', 0),
         ('campos.breaker_open', 0),
+        ('redis.breaker_open', 0),
         # 1 until something says otherwise: the session store is up at boot,
         # because production refuses to start without it.
         ('session.store_up', 1),
@@ -6840,7 +7057,8 @@ def admit_scan(session_id):
     try:
         if _admission_script is None:
             _admission_script = redis_client.register_script(_ADMISSION_LUA)
-        admitted = _admission_script(
+        admitted = _redis_timed(
+            'admission', _admission_script,
             keys=[_admission_key(session_id)],
             args=[SCAN_ADMISSION_RATE, SCAN_ADMISSION_BURST, time.time(),
                   max(60, int(SCAN_ADMISSION_BURST / max(SCAN_ADMISSION_RATE, 0.001)) + 60)],
@@ -7249,6 +7467,24 @@ def _duplicate_refusal(target, submission_method, timestamp):
                **_marked_details(submission_method, timestamp)})
 
 
+def _submit_after_commit(function, payload):
+    """
+    Hand the optional CampOS attempt to the pool; None when it was not taken.
+
+    Runs AFTER the attendance committed, so it must not raise: an exception
+    here (an executor shutting down during a redeploy) would turn a recorded
+    attendance into a 500 and send the student back to scan again for a
+    record that already exists. The row is 'pending', so the sweeper owns it
+    either way.
+    """
+    try:
+        return campos_executor.submit(function, payload)
+    except Exception:                                    # noqa: BLE001
+        app.logger.warning('CampOS immediate attempt not queued; the outbox '
+                           'sweeper will deliver it', exc_info=True)
+        return None
+
+
 def _record_attendance(target, user, data, submission_method, timer):
     """
     Write the attendance row — the one step both methods end in.
@@ -7308,7 +7544,7 @@ def _record_attendance(target, user, data, submission_method, timer):
 
     # CampOS receives the same payload however the student marked attendance;
     # the record it describes is the same official record.
-    if deliver_to_campos and campos_executor.submit(
+    if deliver_to_campos and _submit_after_commit(
         report_attendance_to_campos,
         {
             'attendance_id': record_id,
@@ -7349,6 +7585,31 @@ def _saturated_response(timer, noun):
         'The system is very busy right now. Please try again in a moment '
         f'— your {noun} was not recorded.',
         503, 'database_saturated',
+        headers={'Retry-After': str(max(1, int(
+            os.environ.get('DB_SATURATION_RETRY_SECONDS', 2))))},
+    )
+
+
+def _unavailable_response(timer, noun, error):
+    """
+    The database failed mid-request (connection lost, statement cancelled,
+    server restarting). 503 + Retry-After, never 500, and never "recorded":
+    if the connection died during COMMIT we do not know the outcome, and the
+    unique (student, session) index is what makes the client's retry safe.
+    """
+    try:
+        db.session.rollback()
+    except Exception:                                    # noqa: BLE001
+        db.session.remove()
+    runtime_metrics.increment('db.unavailable')
+    app.logger.error('Attendance %s not confirmed: database unavailable (%s: %s)',
+                     noun, type(error).__name__,
+                     (str(error).splitlines() or [''])[0][:300])
+    return timer.respond(
+        'error',
+        'We could not confirm your attendance just now. Please try again in a '
+        'moment — trying again cannot mark you twice.',
+        503, 'database_unavailable',
         headers={'Retry-After': str(max(1, int(
             os.environ.get('DB_SATURATION_RETRY_SECONDS', 2))))},
     )
@@ -7493,6 +7754,10 @@ def mark_attendance():
         # off and retries instead of treating it as terminal, and so the
         # metric that fires points at the database rather than at this code.
         return _saturated_response(timer, 'scan')
+    except DBAPIError as error:
+        if not _is_database_unavailable(error):
+            raise
+        return _unavailable_response(timer, 'scan', error)
     except Exception:
         # Leave no half-finished transaction on this connection for whichever
         # request picks it up next.
@@ -7643,6 +7908,10 @@ def manual_attendance_sessions():
         sessions = _manual_open_sessions(current_user) if MANUAL_CODE_ENABLED else []
     except PoolTimeoutError:
         return _saturated_response(timer, 'request')
+    except DBAPIError as error:
+        if not _is_database_unavailable(error):
+            raise
+        return _unavailable_response(timer, 'lookup', error)
     response, status = timer.respond('success', '', 200, 'success', extra={
         'enabled': MANUAL_CODE_ENABLED,
         'sessions': sessions,
@@ -7848,11 +8117,22 @@ def submit_manual_attendance():
         return timer.refuse(refusal)
     except PoolTimeoutError:
         return _saturated_response(timer, 'attendance')
+    except DBAPIError as error:
+        if not _is_database_unavailable(error):
+            db.session.rollback()
+            app.logger.exception('Database error in submit_manual_attendance')
+            return timer.respond('error', 'An unexpected server error occurred. '
+                                 'Your attendance could not be confirmed.',
+                                 500, 'server_error')
+        return _unavailable_response(timer, 'code', error)
     except Exception:
         db.session.rollback()
         app.logger.exception('Server error in submit_manual_attendance')
+        # "could not be confirmed", not "was not recorded": an error after
+        # the insert committed would make the latter a false statement.
         return timer.respond('error', 'An unexpected server error occurred. '
-                             'Your attendance was not recorded.',
+                             'Your attendance could not be confirmed — check '
+                             'your dashboard or try again.',
                              500, 'server_error')
     finally:
         # Give the reserved guess back unless it was a wrong code: a correct
@@ -9217,6 +9497,77 @@ def database_pool_exhausted(error):
     )
 
 
+def _is_database_unavailable(error):
+    """
+    True for failures of the DATABASE rather than of this code: the server
+    refused or dropped the connection, a statement was cancelled by
+    statement_timeout, the server is shutting down or in recovery. These are
+    transient and the client should retry; a ProgrammingError or an
+    IntegrityError is not, and keeps its own handling.
+    """
+    if isinstance(error, PoolTimeoutError):
+        return True
+    if isinstance(error, DBAPIError) and getattr(error, 'connection_invalidated', False):
+        return True
+    return isinstance(error, (OperationalError, InterfaceError))
+
+
+def _database_unavailable_response(error, noun='request'):
+    """
+    The one shape for "the database could not do this right now": 503,
+    Retry-After, the transaction rolled back, nothing claimed.
+
+    For a WRITE the honest message is "not confirmed", not "not recorded":
+    a connection lost during COMMIT leaves the outcome unknown to us. That is
+    safe to say because a retry is idempotent — one attendance row per
+    (student, class session) is enforced by a unique index, so the retry
+    either records it or reports it as already recorded.
+    """
+    try:
+        db.session.rollback()
+    except Exception:                                    # noqa: BLE001
+        # The connection is gone; dropping the session returns what is left
+        # of it to the pool to be invalidated. Logged below with the cause.
+        db.session.remove()
+    pool_exhausted = isinstance(error, PoolTimeoutError)
+    runtime_metrics.increment('db.pool.exhausted' if pool_exhausted else 'db.unavailable')
+    app.logger.error('Database unavailable (%s) for %s %s: %s',
+                     type(error).__name__, request.method, request.path,
+                     str(error).splitlines()[0][:300] if str(error) else '')
+    retry_after = str(max(1, int(os.environ.get('DB_SATURATION_RETRY_SECONDS', 2))))
+    outcome = 'database_saturated' if pool_exhausted else 'database_unavailable'
+    if request.is_json or request.path.startswith('/api/') \
+            or request.path == '/mark_attendance':
+        response = jsonify({
+            'status': 'error',
+            'outcome': outcome,
+            'message': ('The system is very busy right now. Please try again in a '
+                        f'moment — your {noun} was not confirmed.'),
+        })
+        response.headers['Retry-After'] = retry_after
+        return response, 503
+    return Response(
+        "<h2>Temporarily unavailable</h2>"
+        "<p>The database could not be reached. Please try again in a moment.</p>",
+        status=503, mimetype='text/html', headers={'Retry-After': retry_after},
+    )
+
+
+@app.errorhandler(OperationalError)
+@app.errorhandler(InterfaceError)
+def database_unavailable(error):
+    return _database_unavailable_response(error)
+
+
+@app.errorhandler(DBAPIError)
+def database_error(error):
+    if _is_database_unavailable(error):
+        return _database_unavailable_response(error)
+    db.session.rollback()
+    app.logger.exception('Database error')
+    return internal_error_handler(error)
+
+
 @app.errorhandler(500)
 def internal_error_handler(e):
     """Never leave a broken transaction attached to the pooled connection."""
@@ -9235,607 +9586,27 @@ def internal_error_handler(e):
 # ============================================================
 
 with app.app_context():
-    db.create_all()
-
-    # ── Idempotent migration: add columns that create_all won't add ──
-    # db.create_all() only creates NEW tables; it never alters existing ones.
-    # This block safely adds any missing columns to production.
-    _default_year, _default_semester = academic_term_of()
-    _migrations = [
-        # Attendance.course_id (was previously commented out)
-        ("attendance", "course_id", "INTEGER REFERENCES course(id)"),
-        # Attendance.session_id — model declares it but older tables lack the
-        # column, so reads/inserts on `attendance` fail until it is added.
-        ("attendance", "session_id", "INTEGER"),
-        ("attendance", "device_id", "VARCHAR(200)"),
-        # Stable CampOS identity binding; email is not an identity key.
-        ("user", "campos_user_id", "VARCHAR(100)"),
-        ("user", "campos_institution_id", "VARCHAR(100)"),
-        # Which university a row belongs to. Backfilled from the address
-        # below; a personal-email account holds '' until it registers for its
-        # first course. Empty rather than NULL because it is half of the
-        # matric uniqueness key, and SQL treats every NULL as distinct.
-        ("user", "institution", "VARCHAR(120) DEFAULT ''"),
-        # Empty string, not NULL: it joins the offering uniqueness key, and
-        # SQL treats NULLs as distinct.
-        ("course", "institution", "VARCHAR(120) DEFAULT ''"),
-        # Self-service signups must confirm their address. Existing rows are
-        # backfilled TRUE by this DDL default so nobody who could sign in
-        # yesterday is locked out today; only rows inserted after this point
-        # start out unconfirmed (the ORM sets False explicitly).
-        ("user", "email_verified", "BOOLEAN DEFAULT TRUE"),
-        # Rotating credential marker. NULL on existing rows, which matches the
-        # empty stamp their already-issued cookies carry, so nobody is signed
-        # out by the upgrade itself.
-        ("user", "security_stamp", "VARCHAR(32)"),
-        # --- The academic calendar a course belongs to ---
-        # Existing rows are adopted into the current term: they were created
-        # for whatever is running now, and a term label they can be filtered
-        # and archived by is strictly better than none.
-        ("course", "academic_year", f"VARCHAR(9) DEFAULT '{_default_year}'"),
-        ("course", "semester", f"VARCHAR(20) DEFAULT '{_default_semester}'"),
-        ("course", "section", "VARCHAR(20) DEFAULT ''"),
-        ("course", "archived", "BOOLEAN DEFAULT FALSE"),
-        ("course", "archived_at", "TIMESTAMP"),
-        # --- Session lifecycle ---
-        # Sessions that predate this are treated as ended: they are history,
-        # and leaving them 'active' would keep their tokens redeemable.
-        ("class_session", "active", "BOOLEAN DEFAULT FALSE"),
-        ("class_session", "ended_at", "TIMESTAMP"),
-        ("class_session", "ended_by_id", "INTEGER"),
-        ("class_session", "kind", "VARCHAR(20) DEFAULT 'Lecture'"),
-        ("class_session", "sequence", "INTEGER DEFAULT 1"),
-        # Which saved room a meeting is held in. NULL on every existing row,
-        # which is exactly right: they were pinned from a browser, and there
-        # is no room to attribute that pin to after the fact.
-        ("class_session", "classroom_id", "INTEGER"),
-        # When a student joined a course.
-        ("enrollments", "enrolled_at", "TIMESTAMP"),
-        # Per-classroom geofence override. NULL on every existing row, which
-        # is exactly right: they were sized against the server-wide default
-        # and should keep being so until a lecturer opts a room out of it.
-        ("classroom", "radius_m", "FLOAT"),
-        # --- The CampOS delivery outbox ---
-        # Existing rows default to 'skipped' deliberately. They were recorded
-        # before the outbox existed, and their delivery already happened (or
-        # already failed) months ago; adopting them as 'pending' would have
-        # the first sweep after an upgrade replay the entire history of the
-        # deployment at CampOS.
-        ("attendance", "campos_state", "VARCHAR(10) DEFAULT 'skipped'"),
-        ("attendance", "campos_attempts", "INTEGER DEFAULT 0"),
-        ("attendance", "campos_next_attempt_at", "TIMESTAMP"),
-        # --- How each attendance was submitted (QR or manual code) ---
-        # Every row that exists before this release was a QR scan, so the
-        # constant DEFAULT is the accurate history, not a placeholder. On
-        # PostgreSQL 11+ adding a NOT NULL column with a constant default is
-        # a catalogue-only change — no table rewrite, no long lock — so this
-        # is safe on a large attendance table and during a rolling deploy:
-        # a worker still running the previous release omits the column and
-        # the server default fills it in.
-        ("attendance", "submission_method", "VARCHAR(20) NOT NULL DEFAULT 'qr'"),
-    ]
-    database_inspector = inspect(db.engine)
-    existing_columns = {
-        table: {column['name'] for column in database_inspector.get_columns(table)}
-        for table in {table for table, _column, _type in _migrations}
-    }
-
-    def _fatal_migration(step, error):
-        """
-        A migration that fails must stop the boot.
-
-        Printing and carrying on is how a worker ends up serving without the
-        unique attendance index: `INSERT ... ON CONFLICT (student_id,
-        session_id)` then has no constraint to name, so every scan in the
-        class returns a 500 — and the log line explaining why scrolled past
-        at boot on a different day.
-        """
-        raise StartupError(
-            f"CRITICAL: schema migration step '{step}' failed and the "
-            f"application cannot serve correctly without it: {error}"
-        ) from error
-    with db.engine.connect() as conn:
-        for table, column, col_type in _migrations:
-            if column in existing_columns[table]:
-                continue
-            quote = db.engine.dialect.identifier_preparer.quote
-            add_column = (
-                "ADD COLUMN IF NOT EXISTS"
-                if db.engine.dialect.name == "postgresql"
-                else "ADD COLUMN"
-            )
-            try:
-                conn.execute(db.text(
-                    f"ALTER TABLE {quote(table)} {add_column} {quote(column)} {col_type}"
-                ))
-                conn.commit()
-            except Exception as _error:
-                conn.rollback()
-                _fatal_migration(f"add {table}.{column}", _error)
-            existing_columns[table].add(column)
-            print(f"[MIGRATION] Added {table}.{column}")
-
-        # The old schema made course.code globally unique, which is exactly
-        # what stopped a course recurring next term. Postgres names the
-        # constraint and can drop it in place; SQLite bakes it into the table
-        # definition and needs the rebuild further down.
-        try:
-            if db.engine.dialect.name == 'postgresql':
-                conn.execute(db.text(
-                    'ALTER TABLE course DROP CONSTRAINT IF EXISTS course_code_key'))
-                conn.commit()
-        except Exception as _error:
-            conn.rollback()
-            _fatal_migration('drop the global course.code unique constraint', _error)
-
-        # ...and put the replacement invariant in its place. create_all() never
-        # alters an existing table, so on an upgraded database dropping the old
-        # constraint without adding this one would leave offerings with NO
-        # uniqueness at all — two simultaneous /add_course posts would both
-        # pass the pre-insert lookup and split one course's enrolments and
-        # sessions across two rows. A fresh database already has the model's
-        # constraint; do not add a redundant second index over it.
-        _course_uniques = database_inspector.get_unique_constraints('course')
-        _course_indexes = database_inspector.get_indexes('course')
-        # Institution is part of the offering key now, so the replacement
-        # invariant has to carry it too — recreating the old four-column one
-        # here would quietly re-impose "only one university may run CSC101".
-        _offering_columns = ['code', 'institution', 'academic_year',
-                             'semester', 'section']
-        _has_offering_unique = any(
-            sorted(c.get('column_names') or []) == sorted(_offering_columns)
-            for c in _course_uniques
-        ) or any(
-            i.get('unique') and sorted(i.get('column_names') or []) == sorted(_offering_columns)
-            for i in _course_indexes
-        )
-        if not _has_offering_unique:
-            try:
-                conn.execute(db.text(
-                    'CREATE UNIQUE INDEX IF NOT EXISTS uq_course_offering '
-                    'ON course (code, institution, academic_year, semester, section)'))
-                conn.commit()
-                print('[MIGRATION] Added the per-offering unique index on course')
-            except Exception as _error:
-                conn.rollback()
-                _fatal_migration('create the per-offering unique index', _error)
-
-        # Nullable links keep standalone/local accounts valid while enforcing
-        # one ScanMark account per CampOS subject. New databases may already
-        # have equivalent ORM-generated indexes; avoid creating redundant
-        # indexes under different names.
-        user_indexes = database_inspector.get_indexes("user")
-        user_unique_constraints = database_inspector.get_unique_constraints("user")
-        has_campos_user_unique = any(
-            index.get("unique")
-            and index.get("column_names") == ["campos_user_id"]
-            for index in user_indexes
-        ) or any(
-            constraint.get("column_names") == ["campos_user_id"]
-            for constraint in user_unique_constraints
-        )
-        has_campos_institution_index = any(
-            index.get("column_names") == ["campos_institution_id"]
-            for index in user_indexes
-        )
-        try:
-            if not has_campos_user_unique:
-                conn.execute(db.text(
-                    'CREATE UNIQUE INDEX IF NOT EXISTS "user_campos_user_id_key" '
-                    'ON "user" (campos_user_id) WHERE campos_user_id IS NOT NULL'
-                ))
-            if not has_campos_institution_index:
-                conn.execute(db.text(
-                    'CREATE INDEX IF NOT EXISTS "user_campos_institution_id_idx" '
-                    'ON "user" (campos_institution_id)'
-                ))
-            conn.commit()
-        except Exception as _error:
-            conn.rollback()
-            _fatal_migration('create the CampOS identity indexes', _error)
-
-        # Backfill the term columns on rows that predate them. The DDL default
-        # covers new rows; existing ones may still hold NULL on Postgres if
-        # the column was added without a default in an earlier release.
-        try:
-            conn.execute(db.text(
-                "UPDATE course SET academic_year = :year "
-                "WHERE academic_year IS NULL OR academic_year = ''"),
-                {'year': _default_year})
-            conn.execute(db.text(
-                "UPDATE course SET semester = :semester "
-                "WHERE semester IS NULL OR semester = ''"),
-                {'semester': _default_semester})
-            conn.execute(db.text(
-                "UPDATE course SET section = '' WHERE section IS NULL"))
-            conn.execute(db.text(
-                "UPDATE course SET archived = FALSE WHERE archived IS NULL"))
-            # Sessions from before the lifecycle existed are finished, and
-            # their end time is the best evidence we have: the last scan.
-            conn.execute(db.text(
-                "UPDATE class_session SET active = FALSE WHERE active IS NULL"))
-            conn.execute(db.text(
-                "UPDATE class_session SET kind = 'Lecture' WHERE kind IS NULL"))
-            conn.execute(db.text(
-                "UPDATE class_session SET sequence = 1 WHERE sequence IS NULL"))
-            conn.execute(db.text(
-                "UPDATE course SET institution = '' WHERE institution IS NULL"))
-            conn.execute(db.text(
-                'UPDATE "user" SET institution = \'\' WHERE institution IS NULL'))
-            conn.execute(db.text(
-                "UPDATE attendance SET campos_state = 'skipped' "
-                "WHERE campos_state IS NULL"))
-            conn.execute(db.text(
-                "UPDATE attendance SET campos_attempts = 0 "
-                "WHERE campos_attempts IS NULL"))
-            conn.commit()
-        except Exception as _error:
-            conn.rollback()
-            _fatal_migration('backfill the academic-term columns', _error)
-
-    # ── Backfill: which university each row belongs to ──
-    # Rows that predate the column. Users come from their address, which is
-    # the same derivation signup uses; courses inherit their coordinator's,
-    # because a course belongs to the school whose staff member runs it.
-    # Idempotent: only rows that still have no institution are touched, and a
-    # personal-email account resolves to nothing and is left for its first
-    # registration to bind.
-    try:
-        _pending = (db.session.query(User.id, User.email)
-                    .filter((User.institution.is_(None)) | (User.institution == ''))
-                    .all())
-        # Anything left unresolved must still be '' rather than NULL: the
-        # column is NOT NULL in the model, and the SQLite rebuild below copies
-        # these rows into a table that enforces it.
-        _assigned = 0
-        for _user_id, _user_email in _pending:
-            _derived = institution_for_email(_user_email or '')
-            if _derived:
-                db.session.query(User).filter(User.id == _user_id).update(
-                    {'institution': _derived}, synchronize_session=False)
-                _assigned += 1
-        if _assigned:
-            db.session.commit()
-            print(f"[MIGRATION] Recorded the institution for {_assigned} account(s)")
-        else:
-            db.session.rollback()
-
-        _orphan_courses = db.session.execute(db.text(
-            'UPDATE course SET institution = COALESCE('
-            '  (SELECT u.institution FROM "user" u WHERE u.id = course.coordinator_id),'
-            "  '') "
-            "WHERE institution IS NULL OR institution = ''")).rowcount
-        db.session.commit()
-        if _orphan_courses:
-            print(f"[MIGRATION] Adopted {_orphan_courses} course(s) into their "
-                  f"coordinator's institution")
-    except Exception as _error:
-        db.session.rollback()
-        _fatal_migration('backfill the institution columns', _error)
-
-    if db.engine.dialect.name == 'sqlite':
-        # SQLite bakes a column-level UNIQUE into the table definition, where
-        # ALTER TABLE cannot reach it and (unlike Postgres) it is not a named
-        # constraint. SQLAlchemy's inspector does not report it either, so it
-        # has to be found through the autoindex SQLite creates for it —
-        # otherwise the upgrade looks successful while the database still
-        # refuses to let CSC201 run a second time. Rebuilding the table is the
-        # only way to drop it.
-        _rebuild_needed = False
-        with db.engine.connect() as conn:
-            for _index in conn.execute(db.text("PRAGMA index_list('course')")).mappings():
-                if _index['origin'] != 'u' or not _index['unique']:
-                    continue
-                _columns = [row['name'] for row in conn.execute(
-                    db.text(f"PRAGMA index_info('{_index['name']}')")).mappings()]
-                if _columns == ['code']:
-                    _rebuild_needed = True
-                    break
-                # The offering key predates multi-institution: without the
-                # institution in it, the second university to run CSC101 this
-                # term is refused as a duplicate. Same remedy — SQLite cannot
-                # ALTER a constraint out of a table definition.
-                if (set(_columns) == {'code', 'academic_year', 'semester', 'section'}):
-                    _rebuild_needed = True
-                    break
-
-        if _rebuild_needed:
-            print("[MIGRATION] Rebuilding `course` so its offering key carries "
-                  "the institution (two universities can run the same code)")
-            _columns = ', '.join(Course.__table__.columns.keys())
-            # Pragmas cannot run inside a transaction, and legacy_alter_table
-            # stops the RENAME from rewriting child tables' references to
-            # `course` — they must keep pointing at the name the new table
-            # will take.
-            _raw = db.engine.raw_connection()
-            try:
-                _cursor = _raw.cursor()
-                _cursor.execute("PRAGMA foreign_keys=OFF")
-                _cursor.execute("PRAGMA legacy_alter_table=ON")
-                _cursor.execute("BEGIN")
-                _cursor.execute("ALTER TABLE course RENAME TO course_pre_term_upgrade")
-                _raw.commit()
-                Course.__table__.create(bind=db.engine)
-                _cursor = _raw.cursor()
-                _cursor.execute("BEGIN")
-                _cursor.execute(
-                    f"INSERT INTO course ({_columns}) "
-                    f"SELECT {_columns} FROM course_pre_term_upgrade")
-                _cursor.execute("DROP TABLE course_pre_term_upgrade")
-                _raw.commit()
-                _cursor.execute("PRAGMA legacy_alter_table=OFF")
-                _cursor.execute("PRAGMA foreign_keys=ON")
-                print("[MIGRATION] `course` rebuilt; offerings are now unique "
-                      "per (code, institution, year, semester, section)")
-            except Exception as _error:
-                _raw.rollback()
-                _fatal_migration('rebuild the course table', _error)
-            finally:
-                _raw.close()
-    else:
-        # Postgres names its constraints, so the same upgrade is two
-        # statements rather than a table rebuild.
-        _existing = next(
-            (constraint for constraint
-             in db.inspect(db.engine).get_unique_constraints('course')
-             if constraint.get('name') == 'uq_course_offering'), None)
-        if _existing and 'institution' not in (_existing.get('column_names') or []):
-            print("[MIGRATION] Widening the offering key to include the "
-                  "institution (two universities can run the same code)")
-            with db.engine.connect() as conn:
-                try:
-                    conn.execute(db.text(
-                        'ALTER TABLE course DROP CONSTRAINT uq_course_offering'))
-                    conn.execute(db.text(
-                        'ALTER TABLE course ADD CONSTRAINT uq_course_offering '
-                        'UNIQUE (code, institution, academic_year, semester, section)'))
-                    conn.commit()
-                except Exception as _error:
-                    conn.rollback()
-                    _fatal_migration('widen the course offering key', _error)
-
-    # ── The matric number becomes unique per institution, not per instance ──
-    # It identifies a student within their own university, and two
-    # universities' numbering formats can collide: under the old global rule
-    # the second student to hold "20200001" anywhere was simply refused.
+    # ── Schema: CHECKED here, never changed here ──
+    # Schema changes are versioned Alembic revisions (migrations/versions),
+    # applied by the explicit deployment step `python migrate.py upgrade`
+    # BEFORE this process starts serving. Importing the application used to
+    # run every ALTER, table rebuild and data backfill itself, on every boot of
+    # every worker; see schema_version.py for why that was moved out.
     #
-    # Legacy rows cannot violate the new rule — a globally unique column is
-    # unique within every subset of it — so there is nothing to reconcile
-    # first.
-    def _matric_unique_columns(inspector):
-        """Every unique key over matric_no, however it was declared."""
-        return [sorted(entry.get('column_names') or [])
-                for entry in (inspector.get_unique_constraints('user')
-                              + [index for index in inspector.get_indexes('user')
-                                 if index.get('unique')])
-                if 'matric_no' in (entry.get('column_names') or [])]
-
-    _matric_keys = _matric_unique_columns(db.inspect(db.engine))
-    _matric_is_global = ['matric_no'] in _matric_keys
-    _matric_is_scoped = ['institution', 'matric_no'] in _matric_keys
-
-    if db.engine.dialect.name == 'sqlite':
-        # SQLite writes a column-level UNIQUE into the table definition, out
-        # of ALTER TABLE's reach, and reports it only through the autoindex
-        # it creates. Same rebuild as `course` above — and `user` is a
-        # reserved word, so every statement quotes it.
-        _user_rebuild = False
-        with db.engine.connect() as conn:
-            for _index in conn.execute(db.text('PRAGMA index_list("user")')).mappings():
-                if not _index['unique']:
-                    continue
-                _columns = [row['name'] for row in conn.execute(
-                    db.text(f"PRAGMA index_info('{_index['name']}')")).mappings()]
-                if _columns == ['matric_no']:
-                    _user_rebuild = True
-                    break
-
-        if _user_rebuild:
-            print('[MIGRATION] Rebuilding `user` so a matric number is unique '
-                  'within a university rather than across the instance')
-            _user_columns = ', '.join(f'"{name}"' for name
-                                      in User.__table__.columns.keys())
-            _raw = db.engine.raw_connection()
-            try:
-                _cursor = _raw.cursor()
-                _cursor.execute("PRAGMA foreign_keys=OFF")
-                # Keeps the RENAME from rewriting attendance, enrollments,
-                # course_instructors, course.coordinator_id and the rest to
-                # point at the temporary name.
-                _cursor.execute("PRAGMA legacy_alter_table=ON")
-                _cursor.execute("BEGIN")
-                _cursor.execute('ALTER TABLE "user" RENAME TO user_pre_matric_upgrade')
-                _raw.commit()
-                User.__table__.create(bind=db.engine)
-                _cursor = _raw.cursor()
-                _cursor.execute("BEGIN")
-                _cursor.execute(
-                    f'INSERT INTO "user" ({_user_columns}) '
-                    f'SELECT {_user_columns} FROM user_pre_matric_upgrade')
-                _cursor.execute("DROP TABLE user_pre_matric_upgrade")
-                _raw.commit()
-                _cursor.execute("PRAGMA legacy_alter_table=OFF")
-                _cursor.execute("PRAGMA foreign_keys=ON")
-                # Nothing may point at a user that is no longer there.
-                _orphans = _raw.cursor().execute(
-                    'PRAGMA foreign_key_check').fetchall()
-                if _orphans:
-                    raise RuntimeError(
-                        f'foreign keys broken by the rebuild: {_orphans[:5]}')
-                print('[MIGRATION] `user` rebuilt; matric numbers are unique '
-                      'per (institution, matric_no)')
-            except Exception as _error:
-                _raw.rollback()
-                _fatal_migration('rebuild the user table', _error)
-            finally:
-                _raw.close()
-    elif _matric_is_global or not _matric_is_scoped:
-        with db.engine.connect() as conn:
-            try:
-                # A NULL institution would opt a row out of the key entirely,
-                # so the column has to be NOT NULL before the key means
-                # anything. SQLite gets this from the rebuild above.
-                if any(column['name'] == 'institution' and column['nullable']
-                       for column in db.inspect(db.engine).get_columns('user')):
-                    conn.execute(db.text(
-                        'ALTER TABLE "user" ALTER COLUMN institution SET NOT NULL'))
-                if _matric_is_global:
-                    # Whatever Postgres called it when the column said UNIQUE.
-                    _global_name = next(
-                        (entry['name'] for entry
-                         in db.inspect(db.engine).get_unique_constraints('user')
-                         if sorted(entry.get('column_names') or []) == ['matric_no']),
-                        'user_matric_no_key')
-                    print('[MIGRATION] Dropping the instance-wide unique on '
-                          'matric_no; it is a per-university number')
-                    conn.execute(db.text(
-                        f'ALTER TABLE "user" DROP CONSTRAINT "{_global_name}"'))
-                if not _matric_is_scoped:
-                    conn.execute(db.text(
-                        'ALTER TABLE "user" ADD CONSTRAINT '
-                        'uq_user_matric_per_institution UNIQUE (institution, matric_no)'))
-                conn.commit()
-            except Exception as _error:
-                conn.rollback()
-                _fatal_migration('scope the matric number to its institution',
-                                 _error)
-
-    # ── Backfill: adopt legacy attendance rows into per-day class sessions ──
-    # Before sessions were wired up, scans were saved with session_id NULL.
-    # Group those rows by (course, calendar day) and attach each group to a
-    # ClassSession so old records show up in the per-session views. Idempotent:
-    # it only ever touches rows that still have no session.
+    # What remains is a read-only comparison of the database's recorded
+    # revision with the one this code was written for. A mismatch is fatal
+    # for the same reason a failed migration was: serving against the wrong
+    # schema is how a worker ends up without the unique attendance index and
+    # 500s every scan in the room.
     try:
-        orphans = Attendance.query.filter(Attendance.session_id.is_(None)).all()
-        if orphans:
-            by_course_day = {}
-            for rec in orphans:
-                # The LOCAL calendar day the scan happened on. Grouping by the
-                # UTC date files an 11pm lecture under the following morning.
-                day = local_date(rec.timestamp or _utcnow())
-                by_course_day.setdefault((rec.course_id, day), []).append(rec)
-
-            for (course_id, day), recs in sorted(by_course_day.items(),
-                                                 key=lambda item: (item[0][0], item[0][1])):
-                day_start, day_end = local_day_bounds_utc(day)
-                session_row = ClassSession.query.filter(
-                    ClassSession.course_id == course_id,
-                    ClassSession.date_created >= day_start,
-                    ClassSession.date_created < day_end
-                ).first()
-                if not session_row:
-                    first_ts = min((r.timestamp for r in recs if r.timestamp),
-                                   default=_utcnow())
-                    session_row = ClassSession(
-                        course_id=course_id,
-                        title=f"Lecture on {day.strftime('%b %d, %Y')}",
-                        # Historical: it is over, and leaving it open would
-                        # keep tokens for it redeemable.
-                        active=False,
-                        ended_at=max((r.timestamp for r in recs if r.timestamp),
-                                     default=first_ts),
-                        date_created=first_ts,
-                    )
-                    db.session.add(session_row)
-                    db.session.flush()
-                for rec in recs:
-                    rec.session_id = session_row.id
-
-            db.session.commit()
-            print(f"[MIGRATION] Linked {len(orphans)} legacy attendance rows to daily class sessions")
-    except Exception as e:
-        db.session.rollback()
-        print(f"[MIGRATION] Session backfill failed (will retry next boot): {e}")
-
-    # ── Load-capacity indexes (idempotent) ──
-    # db.create_all() adds these on fresh databases via the model's
-    # __table_args__, but never touches existing tables — so create them
-    # here for databases that predate the indexes. The unique index is the
-    # race-proof duplicate-scan guard; the others serve the live attendee
-    # feed and the per-student early-warning counts.
-    with db.engine.connect() as conn:
-        try:
-            # The old check-then-insert flow could let two simultaneous
-            # requests both insert; remove any such duplicates (keeping the
-            # earliest scan) so the unique index can be created.
-            result = conn.execute(db.text(
-                "DELETE FROM attendance WHERE session_id IS NOT NULL AND id NOT IN ("
-                " SELECT MIN(id) FROM attendance WHERE session_id IS NOT NULL"
-                " GROUP BY student_id, session_id)"
-            ))
-            conn.commit()
-            if result.rowcount:
-                print(f"[MIGRATION] Removed {result.rowcount} duplicate attendance rows")
-        except Exception as _error:
-            conn.rollback()
-            # Leaving duplicates in place means the unique index below cannot
-            # be created, which means the scan path has no ON CONFLICT target.
-            _fatal_migration('remove duplicate attendance rows', _error)
-
-        for _index_sql in (
-            "CREATE UNIQUE INDEX IF NOT EXISTS uq_attendance_student_session"
-            " ON attendance (student_id, session_id)",
-            "CREATE INDEX IF NOT EXISTS ix_attendance_session_id"
-            " ON attendance (session_id)",
-            "CREATE INDEX IF NOT EXISTS ix_attendance_session_cursor"
-            " ON attendance (session_id, id)",
-            "CREATE INDEX IF NOT EXISTS ix_attendance_course_student"
-            " ON attendance (course_id, student_id)",
-            # Partial: only the rows CampOS is still owed. In a healthy
-            # deployment that set is empty, so this index costs nearly
-            # nothing to carry however large the attendance table gets.
-            "CREATE INDEX IF NOT EXISTS ix_attendance_campos_outbox"
-            " ON attendance (campos_next_attempt_at)"
-            " WHERE campos_state = 'pending'",
-            "CREATE INDEX IF NOT EXISTS ix_enrollments_course_id"
-            " ON enrollments (course_id)",
-            "CREATE INDEX IF NOT EXISTS ix_course_instructors_course_id"
-            " ON course_instructors (course_id)",
-            "CREATE INDEX IF NOT EXISTS ix_class_session_course_id"
-            " ON class_session (course_id)",
-            "CREATE INDEX IF NOT EXISTS ix_class_session_course_active"
-            " ON class_session (course_id, active)",
-            "CREATE INDEX IF NOT EXISTS ix_session_roster_student_course"
-            " ON session_roster (student_id, course_id)",
-            "CREATE INDEX IF NOT EXISTS ix_session_roster_course"
-            " ON session_roster (course_id)",
-            "CREATE INDEX IF NOT EXISTS ix_course_term"
-            " ON course (academic_year, semester)",
-        ):
-            try:
-                conn.execute(db.text(_index_sql))
-                conn.commit()
-            except Exception as _error:
-                conn.rollback()
-                # "will retry next boot" was never true for the unique index:
-                # the worker carried on serving without it, and every scan hit
-                # ON CONFLICT with no matching constraint — a 500 per student,
-                # for the whole class.
-                _fatal_migration(f'create index ({_index_sql.split()[-3]})', _error)
-
-    # ── Backfill: freeze a roster for sessions that predate snapshots ──
-    # Their true roster is unknowable now; today's enrolment is the closest
-    # honest approximation and it is frozen from here on, so at least the
-    # figures stop moving under people.
-    try:
-        _unsnapshotted = [
-            row[0] for row in
-            db.session.query(ClassSession.id)
-            .outerjoin(SessionRoster, SessionRoster.session_id == ClassSession.id)
-            .filter(SessionRoster.session_id.is_(None))
-            .all()
-        ]
-        if _unsnapshotted:
-            for _session_id in _unsnapshotted:
-                _row = db.session.get(ClassSession, _session_id)
-                if _row is not None:
-                    _snapshot_roster(_row)
-            db.session.commit()
-            print(f"[MIGRATION] Captured a roster snapshot for "
-                  f"{len(_unsnapshotted)} existing class session(s)")
-    except Exception as _error:
-        db.session.rollback()
-        _fatal_migration('capture roster snapshots for existing sessions', _error)
+        SCHEMA_STATUS = schema_version.require_current_schema(db.engine)
+    except schema_version.SchemaVersionError as _schema_error:
+        raise StartupError(f"CRITICAL: {_schema_error}") from _schema_error
+    except Exception as _schema_error:   # noqa: BLE001 — re-raised as fatal
+        raise StartupError(
+            f"CRITICAL: could not read the database schema version: {_schema_error}"
+        ) from _schema_error
+    print(f"[SCHEMA] {SCHEMA_STATUS.describe()}")
 
     # ── Legacy notification tables ──
     # A database upgraded from a release that still had the notification

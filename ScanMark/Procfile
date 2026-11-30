@@ -1,1 +1,2 @@
+release: python migrate.py upgrade
 web: gunicorn --config gunicorn.conf.py app:app
