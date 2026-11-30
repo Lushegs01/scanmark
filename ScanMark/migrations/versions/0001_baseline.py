@@ -387,10 +387,18 @@ def upgrade():
     if not has_offering:
         # Dropping the old key without adding this one would leave offerings
         # with no uniqueness at all.
+        name_taken = any(i['name'] == 'uq_course_offering'
+                         for i in inspector.get_indexes('course'))
         bind.execute(sa.text(
             'CREATE UNIQUE INDEX IF NOT EXISTS uq_course_offering '
             'ON course (code, institution, academic_year, semester, section)'))
-        _say('Added the per-offering unique index on course')
+        if name_taken:
+            # IF NOT EXISTS matches the NAME: an older four-column index of
+            # this name stays as it is. Revision 0003 replaces it by columns.
+            _say('An older uq_course_offering index exists without the '
+                 'institution; revision 0003 replaces it')
+        else:
+            _say('Added the per-offering unique index on course')
 
     # 4. One ScanMark account per CampOS subject.
     user_indexes = inspector.get_indexes('user')

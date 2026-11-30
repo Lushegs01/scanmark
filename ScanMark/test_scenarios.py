@@ -55,7 +55,8 @@ def test_upgrade_then_a_class_with_poor_gps_and_a_cross_tenant_attempt(upgraded)
     # --- H: the history survived the upgrade -------------------------------
     assert db.scalar('SELECT count(*) FROM attendance') == 3
     assert db.scalar('SELECT count(*) FROM attendance WHERE session_id IS NULL') == 0
-    assert db.scalar('SELECT version_num FROM alembic_version') == '0002_outbox_claim_token'
+    assert (db.scalar('SELECT version_num FROM alembic_version'),) == \
+        live.schema_version.script_heads()
 
     people = live.seed(db, institutions=('funaab.edu.ng', 'unilag.edu.ng'), students=2,
                        code='CSC305')

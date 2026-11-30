@@ -13,6 +13,7 @@ boot and refuses to start if it is not the revision the code expects.
 | `migrations/env.py` | Alembic environment. Imports `models.py` only — never `app.py`. |
 | `migrations/versions/0001_baseline.py` | The schema as it stood when versioning began, **frozen**, plus the one-time adoption of pre-versioning databases. |
 | `migrations/versions/0002_outbox_claim_token.py` | First ordinary revision (outbox claim token). |
+| `migrations/versions/0003_repair_course_indexes.py` | Replaces a four-column `uq_course_offering` index (no institution) that the baseline could not see past — `IF NOT EXISTS` matched its name — and adds model-declared indexes adoption missed. Found on the first production adoption. |
 | `alembic.ini` | Alembic configuration. Contains no URL and no credentials. |
 
 ## Everyday commands
