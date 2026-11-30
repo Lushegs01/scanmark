@@ -561,7 +561,13 @@ def test_a_full_delivery_queue_no_longer_loses_the_record(monkeypatch):
 def test_outbox_retries_with_backoff_then_dead_letters(monkeypatch):
     monkeypatch.setenv('CAMPOS_API_KEY', 'k')
     monkeypatch.setattr(scanmark, 'CAMPOS_MAX_ATTEMPTS', 3)
-    monkeypatch.setattr(scanmark, 'CAMPOS_RETRY_BASE_SECONDS', 0.001)
+    # Seconds, not milliseconds. The delays are read back as
+    # `next_attempt_at - now`, and with a 1 ms base they were smaller than the
+    # database round trips between scheduling and measuring them — on
+    # PostgreSQL both came out negative and "grows" compared noise. At 10 s
+    # the jittered delays are 5-10 s then 10-20 s, so growth is unambiguous;
+    # the test still runs instantly because it makes each row due itself.
+    monkeypatch.setattr(scanmark, 'CAMPOS_RETRY_BASE_SECONDS', 10.0)
     _coordinator, student, _course, sessions = _seed()
     client = scanmark.app.test_client()
     _login(client, student)
@@ -597,7 +603,10 @@ def test_outbox_retries_with_backoff_then_dead_letters(monkeypatch):
     assert row.campos_next_attempt_at is None
     # Backoff grows. Jitter means it is not exactly doubling, so compare the
     # first and last rather than each consecutive pair.
-    assert seen_delays and seen_delays[-1] >= seen_delays[0]
+    assert len(seen_delays) == 2
+    assert 4.0 <= seen_delays[0] <= 10.0
+    assert 9.0 <= seen_delays[1] <= 20.0
+    assert seen_delays[1] >= seen_delays[0]
     # The attendance itself is untouched by any of this.
     assert Attendance.query.count() == 1
 

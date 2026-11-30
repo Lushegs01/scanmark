@@ -576,3 +576,81 @@ class TestSqlPreview:
         result = _run(['migrate.py', 'sql'], scratch_url)
         assert result.returncode == 1
         assert 'cannot be rendered' in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# 0003: the production shape found on the first real adoption
+# ---------------------------------------------------------------------------
+
+class TestRepairingTheCourseOfferingKey:
+    """
+    Production carried an index NAMED uq_course_offering over the four
+    pre-institution columns. `CREATE UNIQUE INDEX IF NOT EXISTS` matched the
+    name, did nothing, and the log said "Added". Revision 0003 judges by the
+    columns.
+    """
+
+    OFFERING = ("INSERT INTO course (code, title, academic_year, semester, section, "
+                "archived, institution, coordinator_id) VALUES "
+                "('CSC201', :t, '2026/2027', 'First', '', FALSE, :i, :c)")
+
+    def _production_shape(self, url):
+        schema_version.upgrade(url, '0002_outbox_claim_token')
+        drop = ('ALTER TABLE course DROP CONSTRAINT uq_course_offering'
+                if url.startswith('postgresql') else None)
+        statements = [s for s in (
+            drop,
+            'CREATE UNIQUE INDEX uq_course_offering ON course '
+            '(code, academic_year, semester, section)',
+            'DROP INDEX ix_course_code', 'DROP INDEX ix_course_institution',
+            """INSERT INTO "user" (id, full_name, email, password, role, institution)
+               VALUES (1, 'A', 'a@staff.funaab.edu.ng', 'h', 'Course Coordinator',
+                       'funaab.edu.ng'),
+                      (2, 'B', 'b@staff.unilag.edu.ng', 'h', 'Course Coordinator',
+                       'unilag.edu.ng')""",
+        ) if s]
+        if not url.startswith('postgresql'):
+            # SQLite's constraint lives in the table; rebuild without it the
+            # simple way: the four-column index is then the only key.
+            statements.insert(0, 'DROP INDEX IF EXISTS uq_course_offering')
+        _execute(url, *statements)
+        _execute(url, (self.OFFERING, {'t': 'A', 'i': 'funaab.edu.ng', 'c': 1}))
+
+    def test_a_second_university_can_run_the_same_code_after_the_repair(self, scratch_url):
+        if not scratch_url.startswith('postgresql'):
+            pytest.skip('SQLite keeps the model constraint inside the table definition')
+        self._production_shape(scratch_url)
+        with pytest.raises(Exception):      # the bug, before the repair
+            _execute(scratch_url, (self.OFFERING, {'t': 'B', 'i': 'unilag.edu.ng', 'c': 2}))
+        result = _run(['migrate.py', 'upgrade'], scratch_url)
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert 'Dropped the four-column course offering key' in result.stdout
+        _execute(scratch_url, (self.OFFERING, {'t': 'B', 'i': 'unilag.edu.ng', 'c': 2}))
+        with pytest.raises(Exception):      # still one offering per university
+            _execute(scratch_url, (self.OFFERING, {'t': 'Dup', 'i': 'funaab.edu.ng', 'c': 1}))
+        assert _scalar(scratch_url, 'SELECT count(*) FROM course') == 2
+        assert _model_diffs(scratch_url) == []
+        again = _run(['migrate.py', 'upgrade'], scratch_url)
+        assert again.returncode == 0 and '[MIGRATION]' not in again.stdout
+
+    def test_a_correct_database_is_left_alone(self, scratch_url):
+        schema_version.upgrade(scratch_url, '0002_outbox_claim_token')
+        result = _run(['migrate.py', 'upgrade'], scratch_url)
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert '[MIGRATION]' not in result.stdout
+        assert _model_diffs(scratch_url) == []
+
+    def test_the_baseline_no_longer_claims_an_index_it_did_not_create(self, scratch_url):
+        if not scratch_url.startswith('postgresql'):
+            pytest.skip('PostgreSQL named-index behaviour')
+        schema_version.upgrade(scratch_url, '0001_baseline')
+        _execute(scratch_url,
+                 'ALTER TABLE course DROP CONSTRAINT uq_course_offering',
+                 'CREATE UNIQUE INDEX uq_course_offering ON course '
+                 '(code, academic_year, semester, section)',
+                 'DROP TABLE alembic_version')
+        result = _run(['migrate.py', 'upgrade'], scratch_url)
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert 'Added the per-offering unique index' not in result.stdout
+        assert 'revision 0003 replaces it' in result.stdout
+        assert _model_diffs(scratch_url) == []
