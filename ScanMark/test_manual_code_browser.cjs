@@ -142,3 +142,18 @@ test('the manual-code script never asks for the camera', () => {
         fs.readFileSync(require.resolve('./static/attendance-common.js'), 'utf8');
     assert.ok(!/getUserMedia|mediaDevices|BarcodeDetector/.test(source.replace(/^\s*\/\/.*$|\/\*[\s\S]*?\*\//gm, '')));
 });
+
+// ---- Added with the failure-recovery and GPS work -----------------------------
+
+test('a database the server could not reach is retried as busy, not reported as failure', () => {
+    const c = manual.classifyResponse;
+    assert.equal(c(503, { status: 'error', outcome: 'database_unavailable' }, 1).kind, 'busy');
+    assert.equal(c(503, { status: 'error', outcome: 'database_saturated' }, 1).kind, 'busy');
+});
+
+test('a boundary-uncertain reading is a location refusal the page re-measures for', () => {
+    const verdict = manual.classifyResponse(422, {
+        status: 'error', outcome: 'imprecise_location', reason: 'boundary' }, 1);
+    assert.equal(verdict.kind, 'location');
+    assert.equal(verdict.outcome, 'imprecise_location');
+});

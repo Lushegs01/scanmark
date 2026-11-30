@@ -733,12 +733,15 @@ class TestEmailVerification:
         ('Lecturer', 'Lecturer'),
         ('Course Coordinator', 'Course Coordinator'),
     ])
-    def test_staff_sign_in_the_moment_the_account_exists(
+    def test_staff_must_confirm_their_address_before_signing_in(
             self, appmod, client, staff_role, stored):
         """
-        Only students are gated. A lecturer who signs up minutes before a class
-        must not be stuck waiting on an inbox — the account works immediately,
-        unconfirmed address and all.
+        Policy change (authorization hardening): this test used to assert the
+        opposite — that a staff self-signup worked immediately, unconfirmed.
+        The public form accepts any @staff address, so that let a stranger hold
+        a lecturer's mailbox as a Course Coordinator and act straight away.
+        Staff now confirm like students; CampOS and Google sign-in, which
+        prove the address, remain the no-inbox paths.
         """
         from models import User
 
@@ -752,23 +755,35 @@ class TestEmailVerification:
             with appmod.app.app_context():
                 user = User.query.filter_by(email=email).first()
                 assert user is not None and user.role == stored
-                # The row still records the truth: nobody proved this address.
                 assert user.email_verified is False
 
             c = appmod.app.test_client()
             response = c.post('/login', data={'email': email,
                                               'password': VALID_PASSWORD})
-            assert response.status_code == 302, 'staff were held at the login page'
-            assert '/lecturer_dashboard' in response.headers['Location']
+            assert response.status_code == 200, 'an unconfirmed staff signup signed in'
+            assert b'confirm your email' in response.data.lower()
+            assert c.get('/lecturer_dashboard').status_code == 302
+            assert c.post('/add_course', data={'code': 'CSC999', 'title': 'Squat'}
+                          ).status_code in (302, 401)
+            with appmod.app.app_context():
+                from models import Course
+                assert Course.query.filter_by(code='CSC999').count() == 0
         finally:
             appmod.REQUIRE_EMAIL_VERIFICATION = False
 
-    def test_only_the_student_role_is_gated(self, appmod):
+    def test_verification_gates_every_self_service_role_by_default(self, appmod):
         assert appmod.role_requires_email_verification('student') is True
         assert appmod.role_requires_email_verification('Student') is True
-        assert appmod.role_requires_email_verification('Lecturer') is False
-        assert appmod.role_requires_email_verification('course coordinator') is False
+        assert appmod.role_requires_email_verification('Lecturer') is True
+        assert appmod.role_requires_email_verification('course coordinator') is True
+        # Never self-service, so never reached by this gate: those rows come
+        # from CampOS or a deliberate database change.
         assert appmod.role_requires_email_verification('HOD') is False
+
+    def test_the_staff_gate_can_be_switched_off_explicitly(self, appmod, monkeypatch):
+        monkeypatch.setattr(appmod, 'VERIFICATION_REQUIRED_ROLES', (appmod.STUDENT_ROLE,))
+        assert appmod.role_requires_email_verification('Lecturer') is False
+        assert appmod.role_requires_email_verification('student') is True
 
     def test_a_bad_verification_token_is_refused(self, client):
         response = client.get('/verify_email/rubbish', follow_redirects=True)

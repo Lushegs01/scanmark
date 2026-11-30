@@ -60,7 +60,8 @@ def postgres_base_url():
 class ScratchDatabase:
     """A brand-new database, migrated to head; dropped on close()."""
 
-    def __init__(self, kind, tmp_path):
+    def __init__(self, kind, tmp_path, before_migrate=()):
+        """`before_migrate`: SQL run on the empty database first (a legacy schema)."""
         self.kind = kind
         self._admin = None
         if kind == 'sqlite':
@@ -73,8 +74,12 @@ class ScratchDatabase:
             with self._admin.connect() as connection:
                 connection.execute(text(f'CREATE DATABASE {self.name}'))
             self.url = base.set(database=self.name).render_as_string(hide_password=False)
-        schema_version.upgrade(self.url)
         self.engine = create_engine(self.url)
+        if before_migrate:
+            with self.engine.begin() as connection:
+                for statement in before_migrate:
+                    connection.execute(text(statement))
+        schema_version.upgrade(self.url)
 
     def scalar(self, sql, **params):
         with self.engine.connect() as connection:
@@ -118,7 +123,7 @@ class ScratchDatabase:
         return url.render_as_string(hide_password=False)
 
 
-def seed(db, institutions=('funaab.edu.ng',), students=3):
+def seed(db, institutions=('funaab.edu.ng',), students=3, code='CSC201'):
     """One coordinator, `students` enrolled students, one open session, per institution."""
     from werkzeug.security import generate_password_hash
     hashed = generate_password_hash(PASSWORD, method='scrypt')
@@ -143,9 +148,10 @@ def seed(db, institutions=('funaab.edu.ng',), students=3):
             course = connection.execute(text(
                 'INSERT INTO course (code, title, academic_year, semester, section, archived, '
                 'institution, department, faculty, coordinator_id) VALUES '
-                "('CSC201', :t, '2026/2027', 'First', '', FALSE, :i, 'Computer Science', "
+                "(:code, :t, '2026/2027', 'First', '', FALSE, :i, 'Computer Science', "
                 "'Physical Sciences', :c) RETURNING id"),
-                {'t': f'Data Structures ({short})', 'i': institution, 'c': coordinator}).scalar()
+                {'code': code, 't': f'Data Structures ({short})', 'i': institution,
+                 'c': coordinator}).scalar()
             for sid in student_ids:
                 connection.execute(text('INSERT INTO enrollments (user_id, course_id) '
                                         'VALUES (:u, :c)'), {'u': sid, 'c': course})

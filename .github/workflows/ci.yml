@@ -17,7 +17,7 @@ jobs:
   test:
     name: Lint and test
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +33,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pyflakes
+
+      # The live failure-recovery tests kill and restart their own private
+      # redis-server; without the binary they would skip, not run.
+      - name: Install redis-server for the live outage tests
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-server
 
       # Every undefined name that reached main (selectinload, joinedload, json,
       # enrollments, IntegrityError, event, email_executor) would have been
@@ -50,7 +55,8 @@ jobs:
                              schema_version.py migrate.py migrations/env.py \
                              migrations/versions/*.py test_migrations.py \
                              test_resilience.py test_authorization.py \
-                             test_gps.py tools/*.py \
+                             test_gps.py test_scenarios.py live_harness.py \
+                             resilience.py tools/*.py \
                              benchmarks/*.py loadtest/*.py loadtest/journey/*.py \
                              e2e/*.py
 
@@ -126,7 +132,7 @@ jobs:
   postgres:
     name: Boot against Postgres
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     services:
       postgres:
@@ -162,6 +168,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          sudo apt-get update -qq && sudo apt-get install -y -qq redis-server
 
       # Production runs Postgres + Redis, and some code paths (the migration
       # DDL, the Redis-backed QR/session/limiter stores) only exist there.

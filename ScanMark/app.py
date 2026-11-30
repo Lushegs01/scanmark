@@ -1836,7 +1836,8 @@ SELF_SERVICE_STAFF_ROLES = {
 MIN_PASSWORD_LENGTH = int(os.environ.get('MIN_PASSWORD_LENGTH', 10))
 
 # Self-service STUDENT accounts must confirm their address before the password
-# works; staff sign-ups are usable immediately (see VERIFICATION_REQUIRED_ROLES).
+# works, and so must staff sign-ups unless STAFF_EMAIL_VERIFICATION=false
+# (see VERIFICATION_REQUIRED_ROLES).
 # Defaults on in production and off elsewhere, so a local checkout without SMTP
 # still logs in. Never disable it in production: the signup form accepts any
 # address, and the link is the only thing standing between a stranger and an
@@ -2468,6 +2469,44 @@ GEOFENCE_MAX_ACCURACY_M = int(
 # change it.
 GEOFENCE_ACCURACY_ALLOWANCE_M = max(0.0, float(
     os.environ.get('GEOFENCE_ACCURACY_ALLOWANCE_M', 25)))
+
+# When a refused reading is "too far" and when it is merely "not precise
+# enough to tell". Neither changes who is ACCEPTED — that is the radius plus
+# the bounded allowance above, nothing else — only what a refusal SAYS and
+# whether the phone re-measures.
+#
+# The reported accuracy is a ~68% (one-sigma) radius. If the nearest point of
+# the reading's error circle, scaled by this many sigmas, is still inside the
+# room's own radius, the reading cannot tell a student in the back row from one
+# outside the door: telling them "you are 140m away" is a guess presented as
+# a measurement, and it was the commonest false complaint. Those readings are
+# refused as `imprecise_location` instead, which the scanner and the code box
+# answer by taking a fresh fix. A reading whose whole error circle is outside
+# the fence is genuinely somewhere else and keeps `outside_geofence`.
+#
+# 0 disables the distinction (every refusal past the fence is "too far").
+GEOFENCE_UNCERTAIN_SIGMA = max(0.0, float(
+    os.environ.get('GEOFENCE_UNCERTAIN_SIGMA', 1.0)))
+
+
+def geofence_verdict(distance_m, radius_m, accuracy_m, pin_accuracy_m=None):
+    """
+    'inside', 'uncertain' or 'outside' for one reading. Pure; see above.
+
+    'inside' is exactly the old acceptance rule. 'uncertain' and 'outside' are
+    both refusals; they differ only in what the student is told.
+    """
+    fence = radius_m + geofence_allowance_m(accuracy_m, radius_m, pin_accuracy_m)
+    if distance_m <= fence:
+        return 'inside'
+    # The STUDENT's error only. The pin's error already counts in the
+    # allowance, and it is fixed: telling a student to re-measure because
+    # the ROOM was pinned vaguely would send them round a loop that cannot
+    # end. Their own reading is the part a fresh fix can improve.
+    if GEOFENCE_UNCERTAIN_SIGMA > 0 and \
+            distance_m - GEOFENCE_UNCERTAIN_SIGMA * float(accuracy_m) <= radius_m:
+        return 'uncertain'
+    return 'outside'
 
 
 def geofence_allowance_m(accuracy_m, radius_m, pin_accuracy_m=None):
@@ -3157,7 +3196,21 @@ EMAIL_VERIFY_MAX_AGE = 24 * 60 * 60   # link is good for a day
 #: their account works the moment it exists. They are still SENT the link —
 #: confirming still clears the "unproven address" flag CampOS/Google adoption
 #: reads — but nothing waits on it.
-VERIFICATION_REQUIRED_ROLES = (STUDENT_ROLE,)
+#: Staff self-signups must confirm their address too (default on). The
+#: public form accepts ANY @staff.<institution> address, so without the link
+#: a stranger could register a lecturer's mailbox as a Course Coordinator and
+#: act at once — creating courses under that university, holding rosters —
+#: which is privilege acquisition through an unverified flow. Staff who must
+#: be in a classroom in twenty minutes have two paths that need no inbox:
+#: CampOS SSO and Google sign-in, both of which prove the address.
+#: STAFF_EMAIL_VERIFICATION=false restores the previous students-only gate;
+#: it is an explicit, logged risk acceptance, not a default.
+STAFF_EMAIL_VERIFICATION = _env_flag('STAFF_EMAIL_VERIFICATION', True)
+if not STAFF_EMAIL_VERIFICATION:
+    print('[WARN] STAFF_EMAIL_VERIFICATION=false: Lecturer and Course '
+          'Coordinator self-signups work before their address is confirmed.')
+VERIFICATION_REQUIRED_ROLES = (STUDENT_ROLE,) + (
+    (LECTURER_ROLE, COORDINATOR_ROLE) if STAFF_EMAIL_VERIFICATION else ())
 
 
 def role_requires_email_verification(role):
@@ -4633,22 +4686,36 @@ def _is_course_authorized(course):
 
 def _attendance_authorized(course):
     """
-    FIX #8: Extended to allow HOD, Dean, and DAP to READ attendance
-    in addition to coordinators and instructors.
+    True when the current user may READ this course's attendance: its
+    teachers (see _is_course_authorized), or a supervisor whose patch
+    contains it — an HOD for its department, a Dean for its faculty, the
+    DAP for the whole institution.
+
+    Every supervisory grant is bounded by the INSTITUTION first. Department
+    and faculty are free-text names, and every university has a "Computer
+    Science" in "Physical Sciences": matching on the name alone let an HOD,
+    Dean or DAP at one university open another university's register, CSV,
+    analytics and audit trail by changing the id in the URL (and the DAP
+    branch used to return True for every course on the instance). The
+    dashboards already scoped by institution; this per-object check did not.
+
+    Fails closed: a supervisor whose institution, department or faculty is
+    not recorded matches nothing, and an empty value never matches an empty
+    value.
     """
-    role = normalize_role(current_user.role)
     if _is_course_authorized(course):
         return True
-    # A supervisory post only reaches courses inside its own patch, and only
-    # when that patch is actually recorded — a NULL department must never
-    # match a course whose department is also NULL.
+    role = normalize_role(current_user.role)
+    if role not in (HOD_ROLE, DEAN_ROLE, DAP_ROLE):
+        return False
+    institution = institution_of(current_user)
+    if not institution or (course.institution or '') != institution:
+        return False
     if role == HOD_ROLE:
         return bool(current_user.department) and course.department == current_user.department
     if role == DEAN_ROLE:
         return bool(current_user.faculty) and course.faculty == current_user.faculty
-    if role == DAP_ROLE:
-        return True
-    return False
+    return True     # DAP: anything within their own institution
 
 
 # ============================================================
@@ -6753,6 +6820,7 @@ def _prime_metrics():
         'manual.guard_unavailable', 'manual.guard_refused',
         'manual.invalid_code', 'manual.guard_refund_failed',
         'attendance.closed_during_submission',
+        'geofence.uncertain', 'geofence.outside',
         'attendance.recorded.qr', 'attendance.recorded.manual_code',
     ):
         runtime_metrics.increment(counter, 0)
@@ -7431,6 +7499,23 @@ def _enforce_classroom_geofence(target, data, again='scan again'):
     if pin_accuracy_m and distance_m <= geofence_radius_m + geofence_allowance_m(
             accuracy_m, geofence_radius_m, pin_accuracy_m):
         return
+    if geofence_verdict(distance_m, geofence_radius_m, accuracy_m,
+                        pin_accuracy_m or None) == 'uncertain':
+        # Not "too far": the reading is too vague to say. No distance in the
+        # reply — the student is told what would help, not a number that
+        # might be wrong by the width of the room.
+        runtime_metrics.increment('geofence.uncertain')
+        raise AttendanceRefusal(
+            f'Your location reading (±{math.ceil(accuracy_m)}m) is not precise enough '
+            'to confirm you are inside the classroom. Hold your phone still for a few '
+            'seconds — near a window or doorway if you can, with Wi-Fi on — and '
+            f'{again}.',
+            422, 'imprecise_location',
+            extra={'accuracy_m': round(accuracy_m),
+                   'max_accuracy_m': GEOFENCE_MAX_ACCURACY_M,
+                   'reason': 'boundary'},
+        )
+    runtime_metrics.increment('geofence.outside')
     # Never shown as at or under the limit: truncating used to refuse a
     # student at 100.6m as "100m away (max 100m)", which reads as a bug. (Not
     # a plain ceil either: float noise would turn 600m into "601m".)

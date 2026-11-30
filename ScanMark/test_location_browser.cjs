@@ -350,3 +350,67 @@ test('the scanner and the code box on one page share a single watch', () => {
     codeBox.stopWatching();
     assert.equal(geo.live.length, 0, 'a GPS watch outlived every page that wanted it');
 });
+
+// ---- Added with the GPS reliability work ------------------------------------
+
+test('a browser with no Geolocation API is told so, not left waiting', async () => {
+    const locator = common.createLocator({ geolocation: null, maxLocationAccuracyM: 100 });
+    await assert.rejects(locator.acquire(0), error => {
+        assert.equal(error.locationProblem, true);
+        assert.match(error.message, /not supported/);
+        return true;
+    });
+});
+
+test('the payload carries latitude as lat and longitude as lon', () => {
+    const locator = locatorFor(fakeGeolocation());
+    const body = locator.payload(reading(12.4, Date.now(), 7.2215, 3.4402));
+    assert.equal(body.lat, 7.2215);
+    assert.equal(body.lon, 3.4402);
+    assert.equal(body.accuracy_m, 12.4);
+    assert.ok(Number.isInteger(body.location_age_ms) && body.location_age_ms >= 0);
+    // Nothing the server must not trust is sent: no distance, no verdict.
+    assert.deepEqual(Object.keys(body).sort(), ['accuracy_m', 'lat', 'location_age_ms', 'lon']);
+});
+
+test('the watch asks for a fresh high-accuracy reading with a bounded timeout', () => {
+    const geo = fakeGeolocation();
+    const locator = locatorFor(geo);
+    locator.startWatching();
+    const options = geo.watches[0].options;
+    assert.equal(options.enableHighAccuracy, true);
+    assert.equal(options.maximumAge, 0);
+    assert.ok(options.timeout > 0 && options.timeout <= 20000);
+    locator.stopWatching();
+});
+
+test('a GPS that never answers ends the wait with advice, inside the budget', async () => {
+    const geo = fakeGeolocation();
+    geo.onWatch = watch => watch.failure({ code: 3 });       // timeout, then silence
+    const locator = locatorFor(geo, { budgetMs: 600 });
+    const started = Date.now();
+    await assert.rejects(locator.acquire(0), error => {
+        assert.equal(error.locationProblem, true);
+        assert.match(error.message, /window|Wi-Fi/);
+        return true;
+    });
+    assert.ok(Date.now() - started < 3000, 'the page is never blocked indefinitely');
+    locator.stopWatching();
+});
+
+test('location services switched off (position unavailable) names the setting', () => {
+    const say = ua => common.createLocator({ geolocation: fakeGeolocation(), userAgent: ua })
+        .describeError({ code: 2 });
+    assert.match(say(IPHONE_SAFARI), /Location Services/);
+    assert.match(say(ANDROID_CHROME), /Turn on Location/);
+});
+
+test('a reading the server would refuse as stale is never chosen', async () => {
+    const geo = fakeGeolocation();
+    geo.onWatch = watch => watch.success(reading(5, Date.now() - 120000));   // 2 min old
+    geo.onRequest = request => setTimeout(() => request.success(reading(18, Date.now())), 50);
+    const locator = locatorFor(geo, { budgetMs: 2000 });
+    const position = await locator.acquire(0);
+    assert.equal(position.coords.accuracy, 18, 'the fresh reading, not the sharper stale one');
+    locator.stopWatching();
+});

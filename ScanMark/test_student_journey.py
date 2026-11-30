@@ -62,16 +62,32 @@ class TestGeofenceAllowance:
         assert response.status_code == 200, response.get_json()
 
     def test_a_vague_reading_buys_no_more_than_the_cap(self, appmod, seed, login):
+        """
+        Updated with the boundary-uncertainty policy: a ±90m reading at 130m
+        is still REFUSED (the allowance is capped at 25m — acceptance did not
+        move), but it is no longer called "too far". Its error circle reaches
+        40m from the pin, so the honest answer is "not precise enough", which
+        makes the phone take a fresh reading instead of blaming the student.
+        """
         _pin(appmod, seed)
         kemi = login(seed['student_email'])
         response = _scan_at(appmod, seed, kemi, 130, 90)
         body = response.get_json()
         assert response.status_code == 422
+        assert body['outcome'] == 'imprecise_location'
+        assert body['reason'] == 'boundary'
+        assert body['accuracy_m'] == 90
+        assert 'away' not in body['message']
+
+    def test_a_precise_reading_past_the_fence_is_too_far(self, appmod, seed, login):
+        _pin(appmod, seed)
+        kemi = login(seed['student_email'])
+        body = _scan_at(appmod, seed, kemi, 130, 10).get_json()
         assert body['outcome'] == 'outside_geofence'
         # What the scanner uses to tell drift from being somewhere else.
         assert body['distance_m'] == 130
         assert body['radius_m'] == 100
-        assert body['accuracy_m'] == 90
+        assert body['accuracy_m'] == 10
 
     def test_somewhere_else_is_still_refused(self, appmod, seed, login):
         _pin(appmod, seed)

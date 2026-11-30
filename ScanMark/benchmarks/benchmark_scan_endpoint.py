@@ -19,12 +19,18 @@ import statistics
 import sys
 import time
 
-os.environ.setdefault('DATABASE_URL', 'sqlite:///:memory:')
+# A file, not :memory: — the schema is created by the migrations, on their
+# own connection, before the app (which only checks it) is imported.
+os.environ.setdefault('DATABASE_URL', 'sqlite:///' + os.path.join(
+    __import__('tempfile').mkdtemp(prefix='scanmark-bench-'), 'bench.db'))
 os.environ.setdefault('SECRET_KEY', 'benchmark-only-secret')
 os.environ.setdefault('SCANMARK_DISABLE_SCHEDULER', '1')
 os.environ.setdefault('SCAN_CONFIRMATION_EMAILS', 'false')
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import schema_version  # noqa: E402
+
+schema_version.upgrade()
 import app as scanmark  # noqa: E402
 from flask import g  # noqa: E402
 from models import ClassSession, Course, User, db, enrollments  # noqa: E402
@@ -76,6 +82,11 @@ def main():
         db.session.commit()
         student_ids = [student.id for student in students]
         token = scanmark.generate_signed_qr(class_session.id)
+        # The classroom geofence is required by default, so pin the room and
+        # have every phone report a fresh, precise fix inside it: the geofence
+        # is a real stage of every scan and belongs in the measurement.
+        room = (7.2200, 3.4400)
+        scanmark.set_class_location(class_session.id, *room, accuracy_m=8)
 
         samples = []
         started = time.perf_counter()
@@ -90,6 +101,12 @@ def main():
             request_started = time.perf_counter()
             response = client.post('/mark_attendance', json={
                 'qr_data': token,
+                # When the camera read the code, epoch ms, as the real
+                # scanner sends it. Required since REQUIRE_CAPTURED_AT; without
+                # it every scan was refused and this measured only the refusal.
+                'captured_at': time.time() * 1000,
+                'lat': room[0] + 0.0002, 'lon': room[1],      # ~22 m from the pin
+                'accuracy_m': 12, 'location_age_ms': 400,
                 'user_marker': str(student_id),
                 'device_id': 'local-benchmark',
             })

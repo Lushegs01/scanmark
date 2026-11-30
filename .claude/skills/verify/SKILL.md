@@ -20,11 +20,15 @@ export SCANMARK_ENV=development \
        REDIS_URL=redis://127.0.0.1:6390/0 \
        MAIL_SERVER=127.0.0.1 MAIL_PORT=2525 \
        GUNICORN_CMD_ARGS="-b 127.0.0.1:8100"
+/tmp/venv/bin/python migrate.py upgrade                     # the release step
 /tmp/venv/bin/gunicorn --config gunicorn.conf.py app:app   # the real Procfile command
 ```
 
-- `import app` runs `db.create_all()` + idempotent migrations + legacy backfill — seed
-  data with a script that imports `app` under the same env.
+- Run `python migrate.py upgrade` (same env) BEFORE starting gunicorn: the app
+  only checks the schema version and refuses to boot on an unmigrated database.
+  Seed data with a script that imports `app` under the same env (the e2e/loadtest
+  seed scripts migrate first themselves). `live_harness.py` wraps all of this
+  (scratch DB, private redis-server, real gunicorn) for scripted checks.
 - `MAIL_SERVER=127.0.0.1` makes background email sends fail instantly (connection
   refused) instead of hanging on Gmail; those `❌ Failed to send email` lines in the
   log are expected and prove sends are off the request path.

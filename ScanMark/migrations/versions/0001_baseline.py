@@ -280,7 +280,9 @@ def _sqlite_rebuild(bind, table, frozen, columns_sql):
     ALTER cannot reach it; a rebuild is the only way to drop one. Uses the
     migration's own connection (a second connection would deadlock on the
     open write transaction). legacy_alter_table stops the RENAME from
-    rewriting child tables' FOREIGN KEYs to point at the temporary name.
+    rewriting child tables' FOREIGN KEYs to point at the temporary name —
+    but only while foreign-key enforcement is OFF on the connection, which
+    schema_version guarantees for every SQLite migration connection.
     """
     quoted = bind.dialect.identifier_preparer.quote(table)
     backup = f'{table}_pre_alembic_rebuild'

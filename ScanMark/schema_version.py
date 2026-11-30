@@ -200,6 +200,16 @@ def _migration_connection(url):
     engine = create_engine(url, future=True)
     try:
         with engine.connect() as connection:
+            if connection.dialect.name == 'sqlite':
+                # A table rebuild renames the original; with foreign keys
+                # enforced SQLite rewrites every child table's REFERENCES to
+                # the temporary name, whatever legacy_alter_table says. The
+                # pragma only takes effect outside a transaction, so it is set
+                # here, before Alembic begins one. (A process that also
+                # imported app.py has it ON for every SQLite engine.) The
+                # rebuild verifies integrity itself with foreign_key_check.
+                connection.exec_driver_sql('PRAGMA foreign_keys=OFF')
+                connection.commit()
             if connection.dialect.name == 'postgresql':
                 connection.execute(text('SELECT pg_advisory_lock(:key)'),
                                    {'key': MIGRATION_ADVISORY_LOCK_KEY})
