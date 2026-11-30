@@ -625,6 +625,17 @@ the limits on the database role instead
   `CAMPOS_MAX_ATTEMPTS` (visible in `/internal/metrics`).
 - `gunicorn` graceful shutdown finishes in-flight requests; deploy with a
   rolling restart so a class never sees all instances down at once.
+- **No threads in the gunicorn master.** With `preload_app` the master imports
+  the app and forks every worker, so any thread alive in it at `fork()` can
+  leave a lock held, forever, in the new worker. Two did: the CampOS sweeper
+  (started at import; it also swept from the master) held SQLAlchemy's
+  mapper-configuration mutex and hung the worker's first query, and gunicorn
+  25.1's control-socket thread hung workers before they booted. Both now stay
+  out of the master: `gunicorn.conf.py` sets `SCANMARK_THREADS_AFTER_FORK`, so
+  the sweeper starts in each worker (`post_fork`) only; mappers are configured
+  before the fork; the control socket is off (`GUNICORN_CONTROL_SOCKET=true`
+  re-enables it). A worker that hung like this would only have been replaced
+  after `GUNICORN_TIMEOUT`.
 
 ### Monitoring
 

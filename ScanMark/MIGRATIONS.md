@@ -45,8 +45,12 @@ no-op. Run it **before** the new release takes traffic (see "Deploying").
 ```bash
 python migrate.py sql
 ```
-Prints the SQL an upgrade would run, without connecting to run it — for review
-by a DBA, or for a change window.
+Prints the SQL an upgrade would run, without running it — for review by a DBA,
+or for a change window. For an empty database that is the full fresh-install
+DDL; for a versioned one, only the pending revisions. A pre-versioning database
+is refused with an explanation: its adoption inspects what is actually there
+step by step, so it cannot be rendered in advance — back it up and run
+`upgrade`, which prints every change it makes.
 
 ```bash
 python migrate.py downgrade 0001_baseline

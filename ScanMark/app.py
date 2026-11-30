@@ -31,7 +31,7 @@ from sqlalchemy.exc import (
     TimeoutError as PoolTimeoutError,
 )
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import configure_mappers, joinedload
 from sqlalchemy.pool import Pool
 import redis
 from redis.backoff import NoBackoff
@@ -9714,6 +9714,12 @@ with app.app_context():
               f"{', '.join(LEGACY_COURSE_REF_TABLES)}. Course deletion clears "
               f"them. Safe to DROP at any time, including while running.")
 
+    # Configure every ORM mapper now, once, in the importing process. Mapper
+    # configuration is lazy and serialised by a process-global mutex; doing it
+    # here means a forked worker never needs that mutex at all, so it cannot
+    # inherit it held from whatever the parent was doing at fork().
+    configure_mappers()
+
     # Release the scoped session before disposing preload connections.  This
     # also keeps in-memory SQLite smoke tests from tearing down a live session.
     db.session.remove()
@@ -9727,7 +9733,11 @@ with app.app_context():
 # threads do not survive fork, so the thread has to be (re)started in each
 # child. post_fork in gunicorn.conf.py calls this; the call here covers every
 # other way the module is run (the dev server, a management shell, a test).
-if campos_is_configured() and not _env_flag('CAMPOS_SWEEPER_DISABLED', False):
+if campos_is_configured() and not _env_flag('CAMPOS_SWEEPER_DISABLED', False) \
+        and not _env_flag('SCANMARK_THREADS_AFTER_FORK', False):
+    # Under gunicorn the master must not run threads it then forks: a lock one
+    # of them holds at fork() is copied, held, into the worker (see post_fork
+    # in gunicorn.conf.py, which starts the sweeper in each worker instead).
     start_campos_sweeper()
 
 

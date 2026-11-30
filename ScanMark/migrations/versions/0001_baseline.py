@@ -315,6 +315,12 @@ def upgrade():
     dialect = bind.dialect.name
     quote = bind.dialect.identifier_preparer.quote
     frozen = _frozen_metadata()
+    if op.get_context().as_sql:
+        # `migrate.py sql` (offline mode): there is no database to inspect, so
+        # only the fresh-install path can be rendered. Adopting an existing
+        # database depends on what it contains and must run online.
+        frozen.create_all(bind=bind, checkfirst=False)
+        return
     existing_tables = set(sa.inspect(bind).get_table_names())
     adopting = 'user' in existing_tables
     if adopting:

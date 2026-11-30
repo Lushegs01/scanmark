@@ -89,7 +89,27 @@ def main(argv=None):
         command.history(config, verbose=False)
         return 0
     if args.command == 'sql':
-        command.upgrade(config, 'head', sql=True)
+        # Offline: print SQL without running it. Only what can be decided
+        # without reading the database: a fresh install, or the revisions
+        # after the one recorded. Adopting a pre-versioning database inspects
+        # it step by step, so it cannot be previewed — back up and run
+        # `upgrade`, which reports every change it makes.
+        status = _status(url)
+        if status.state == 'unversioned':
+            print('[migrate] this database predates versioned migrations; its '
+                  'adoption depends on what it contains and cannot be rendered '
+                  'as SQL. Back it up and run `python migrate.py upgrade`.',
+                  file=sys.stderr)
+            return 1
+        if status.state == 'unknown':
+            print(f'[migrate] {status.describe()}', file=sys.stderr)
+            return 1
+        if status.state == 'current':
+            print('-- nothing to do: the database is at '
+                  f'{", ".join(status.database)}')
+            return 0
+        start = f'{status.database[0]}:' if status.database else ''
+        command.upgrade(config, f'{start}head', sql=True)
         return 0
     if args.command == 'revision':
         if args.autogenerate:

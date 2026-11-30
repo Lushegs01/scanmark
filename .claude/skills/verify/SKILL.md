@@ -33,7 +33,9 @@ export SCANMARK_ENV=development \
   refused) instead of hanging on Gmail; those `❌ Failed to send email` lines in the
   log are expected and prove sends are off the request path.
 - Kill with `pkill -x gunicorn` — NEVER `pkill -f gunicorn` (matches your own shell).
-  A `gunicorn.ctl` socket file appears in the app dir while running; don't commit it.
+  gunicorn's control socket (`gunicorn.ctl`) is disabled in gunicorn.conf.py (its
+  thread raced the worker fork); `GUNICORN_CONTROL_SOCKET=true` brings it back —
+  don't commit the socket file if you do.
 
 ## Driving the scan flow
 

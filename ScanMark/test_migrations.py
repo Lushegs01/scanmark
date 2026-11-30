@@ -547,3 +547,32 @@ class TestPostgresFailureAndConcurrency:
         assert _status(scratch_url).database == HEAD
         # Exactly one adopted daily session, not one per run.
         assert _scalar(scratch_url, 'SELECT count(*) FROM class_session') == 2
+
+
+# ---------------------------------------------------------------------------
+# `migrate.py sql`: the offline preview
+# ---------------------------------------------------------------------------
+
+class TestSqlPreview:
+    """It used to crash: the baseline inspects the database, offline has none."""
+
+    def test_an_empty_database_previews_the_fresh_install(self, scratch_url):
+        result = _run(['migrate.py', 'sql'], scratch_url)
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert result.stdout.count('CREATE TABLE') == 12
+        assert 'uq_attendance_student_session' in result.stdout
+        assert _status(scratch_url).state == 'empty', 'a preview must write nothing'
+
+    def test_a_pending_database_previews_only_what_is_pending(self, scratch_url):
+        schema_version.upgrade(scratch_url, '0001_baseline')
+        result = _run(['migrate.py', 'sql'], scratch_url)
+        assert result.returncode == 0, result.stderr[-2000:]
+        assert 'campos_claim_token' in result.stdout
+        assert 'CREATE TABLE' not in result.stdout
+        assert _status(scratch_url).database == ('0001_baseline',)
+
+    def test_an_unversioned_database_is_refused_with_the_reason(self, scratch_url):
+        _older_database(scratch_url)
+        result = _run(['migrate.py', 'sql'], scratch_url)
+        assert result.returncode == 1
+        assert 'cannot be rendered' in result.stderr
